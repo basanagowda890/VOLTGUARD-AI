@@ -40,7 +40,7 @@ VOLTGUARD AI is a software-only enterprise analytics and anomaly detection platf
 | **Phase 1** | Separate `frontend/` & `backend/`, FastAPI foundation, CORS, Supabase PostgreSQL (`SELECT 1`) & Gateway health checks | **Completed** |
 | **Phase 2** | 13 PostgreSQL tables, foreign keys, indexes, triggers, non-recursive RLS, private Storage buckets, Supabase Auth (ES256 JWKS) & React protected routes | **Completed** |
 | **Phase 3** | Streamed CSV upload (up to 500 MB FastAPI cap), TUS resumable Storage (>6 MB), header preflight, Pandas/NumPy chunked SGCC validation, data quality analytics, reproducible preprocessing & batched PostgreSQL ingestion | **Completed** |
-| **Phases 4–9** | Backend APIs & trained ML integration for Consumer Analysis, Geographical Analysis, AI Detection, Early Warning, Model Performance, Investigations & Reports | **Frontend UI Ready / Awaiting Backend Phases** |
+| **Phases 4–9** | Real Scikit-learn & XGBoost ML detection (Isolation Forest, LOF, Random Forest, XGBoost), Geospatial Clustering (K-Means++, DBSCAN), Dashboard Analytics, Consumer History, Early Warnings, Investigations & Notes, CSV/PDF Report Exports, and full React-to-FastAPI live integration | **Completed** |
 
 ---
 
@@ -54,7 +54,7 @@ VOLTGUARD AI is a software-only enterprise analytics and anomaly detection platf
 
 ### Backend (`backend/`)
 - **API Framework:** Python 3.11+, FastAPI, Uvicorn, Pydantic v2, Pydantic Settings, Python-Multipart
-- **Data & Preprocessing:** Pandas, NumPy
+- **Data, ML & Reporting:** Pandas, NumPy, Scikit-learn (Isolation Forest, Local Outlier Factor, Random Forest, K-Means++, DBSCAN), XGBoost, Joblib, ReportLab (PDF exports)
 - **Security & HTTP:** PyJWT (`pyjwt[crypto]`, ES256/RS256 JWKS verification), HTTPX
 - **Cloud & Database:** Supabase Python SDK (`supabase`), `psycopg[binary]` (PostgreSQL driver)
 - **Testing:** Pytest
@@ -75,10 +75,10 @@ flowchart TB
     subgraph API["Application Layer - FastAPI Backend (http://127.0.0.1:8001)"]
         Gateway["FastAPI App + CORSMiddleware (localhost:5173, 127.0.0.1:5173)"]
         Sec["Security & RBAC Layer (JWKS ES256/RS256 Verifier + PostgreSQL Role Guard)"]
-        Routes["API Routers (/api: health, auth, profiles, datasets)"]
-        Services["Service Layer (AuthService, ProfileService, DatasetService)"]
-        Pipeline["SGCC Pipeline (Pandas + NumPy: Preflight, Chunked Validator, Preprocessor)"]
-        Repos["Repository Layer (ProfileRepository, DatasetRepository via psycopg)"]
+        Routes["API Routers (/api: health, auth, profiles, dashboard, datasets, consumers, geographic, detection, early-warning, models, investigations, reports)"]
+        Services["Service Layer (AuthService, ProfileService, DatasetService, DetectionService, ReportService)"]
+        Pipeline["ML & Data Pipeline (Pandas, NumPy, Scikit-learn, XGBoost, Joblib, ReportLab)"]
+        Repos["Repository Layer (ProfileRepository, DatasetRepository, AnalyticsRepository, WorkflowRepository via psycopg)"]
         Gateway --> Sec --> Routes --> Services
         Services --> Pipeline
         Services --> Repos
@@ -567,10 +567,21 @@ Interactive OpenAPI documentation is available at `http://127.0.0.1:8001/docs`.
 | **Datasets** | `POST /api/datasets/{id}/preprocess` | `admin`, `analyst` | Configure & preview reproducible preprocessing (`keep \| mean \| median \| zero`) |
 | **Datasets** | `POST /api/datasets/{id}/process` | `admin`, `analyst` | Preprocess & batch-upsert `consumers` into PostgreSQL |
 | **Datasets** | `GET /api/datasets/{id}/consumers` | Authenticated | Paginated processed consumers with search & `theft_flag` filter |
+| **Datasets** | `GET /api/datasets/{id}/quality` | Authenticated | Alias for dataset quality metrics |
+| **Datasets** | `GET /api/datasets/{id}/download` | `admin`, `analyst` | Stream original CSV download from private Storage |
 | **Datasets** | `DELETE /api/datasets/{id}` | `admin` | Delete unreferenced dataset & private storage file (`409` if referenced) |
-
-### Planned Endpoints (Phases 4–9)
-- `/api/dashboard/*`, `/api/consumers/*`, `/api/geographic/*`, `/api/detection/*`, `/api/early-warning/*`, `/api/models/*`, `/api/investigations/*`, `/api/reports/*` (currently handled in the frontend via clearly labeled demonstration fixtures).
+| **Profiles** | `GET /api/profiles/assignees` | `admin`, `analyst`, `investigator` | List eligible operators for investigation assignment |
+| **Dashboard** | `GET /api/dashboard/summary`, `/consumption-trends`, `/recent-activity`, `/overview` | Authenticated | Real PostgreSQL cohort KPIs, dataset consumption trends, risk counts & timeline |
+| **Consumers** | `GET /api/consumers`, `/{id}`, `/{id}/consumption`, `/{id}/history` | Authenticated | Paginated consumer directory, historical CSV curve extraction & detection history |
+| **Geographic** | `GET /api/geographic/consumers`, `/locations`, `/clusters`, `/area-risk` | Authenticated | Genuine-coordinate consumer locations, K-Means++ / DBSCAN clusters & area-risk |
+| **Geographic** | `POST /api/geographic/locations`, `DELETE /api/geographic/locations/{id}` | `admin`, `analyst` | Persist & remove operator-assigned or verified coordinate mappings |
+| **Detection** | `POST /api/detection/run` | `admin`, `analyst` | Execute Scikit-learn / XGBoost detection (`isolation_forest`, `local_outlier_factor`, `random_forest`, `xgboost`) |
+| **Detection** | `GET /api/detection/runs`, `/runs/{id}`, `/results`, `/results/{id}`, `/models` | Authenticated | Detection runs, filtered results, feature attribution explanations & model catalog |
+| **Early Warning** | `GET /api/early-warning`, `/history` | Authenticated | Active & historical high/critical risk warnings generated from ML runs |
+| **Early Warning** | `PATCH /api/early-warning/{id}` | `admin`, `analyst`, `investigator` | Acknowledge, escalate, resolve, or dismiss warnings |
+| **Models** | `GET /api/models`, `/performance`, `/comparison` | Authenticated | Saved model versions, held-out supervised metrics & unsupervised outlier stats |
+| **Investigations** | `GET/POST /api/investigations`, `GET/PATCH /{id}`, `POST /{id}/notes` | Auth / `admin`,`analyst`,`investigator` (writes) | Full case lifecycle, operator assignment & timestamped audit notes |
+| **Reports** | `GET /api/reports`, `POST /api/reports/generate`, `GET /{id}/download` | Auth / `admin`,`analyst`,`investigator` (writes) | Server-generated CSV & ReportLab PDF exports in private `reports` bucket |
 
 ---
 
@@ -632,20 +643,22 @@ Electricity theft detection/
     ├── requirements.txt
     ├── migrations/
     │   ├── 001_phase2_schema_and_rls.sql
-    │   └── 002_phase3_dataset_metadata_columns.sql
+    │   ├── 002_phase3_dataset_metadata_columns.sql
+    │   └── 003_phase4_ml_and_reporting_metadata.sql
     ├── tests/
     │   ├── test_health.py
     │   ├── test_phase2_schema_and_auth.py
-    │   └── test_phase3_datasets.py
+    │   ├── test_phase3_datasets.py
+    │   └── test_phase4_ml_and_domain.py
     └── app/
         ├── main.py
-        ├── api/routes/                 # health.py, auth.py, profiles.py, dataset.py
+        ├── api/routes/                 # health, auth, profiles, dashboard, dataset, consumers, geographic, detection, early_warning, models, investigations, reports
         ├── core/                       # config.py, logging.py, security.py
         ├── integrations/               # supabase.py, storage.py
-        ├── ml/preprocessing/           # sgcc_pipeline.py
-        ├── repositories/               # profile_repository.py, dataset_repository.py
-        ├── schemas/                    # health.py, auth.py, profile.py, dataset.py
-        └── services/                   # health_service.py, auth_service.py, profile_service.py, dataset_service.py
+        ├── ml/                         # features.py, model_loader.py, anomaly_detection/, classification/, clustering/, preprocessing/
+        ├── repositories/               # profile_repository, dataset_repository, analytics_repository, workflow_repository
+        ├── schemas/                    # health, auth, profile, dataset, domain
+        └── services/                   # health_service, auth_service, profile_service, dataset_service, detection_service, report_service
 ```
 
 ---
@@ -682,6 +695,7 @@ npm run dev
 1. Apply the idempotent SQL migrations in order against your Supabase PostgreSQL database:
    - `backend/migrations/001_phase2_schema_and_rls.sql`
    - `backend/migrations/002_phase3_dataset_metadata_columns.sql`
+   - `backend/migrations/003_phase4_ml_and_reporting_metadata.sql`
 2. Register your primary operator user through `/register` (all public signups default to `viewer` for security).
 3. Promote that first administrator once in Supabase SQL Editor:
 
@@ -697,7 +711,7 @@ Afterwards, role assignments for other users can be managed via `PATCH /api/prof
 
 ## 12. Testing & Verification
 
-### Backend Tests (`25` tests covering Health, Auth/RBAC/RLS, and Dataset 10 KB–500 MB Streaming + Preprocessing + Batch Insertion)
+### Backend Tests (Health, Auth/RBAC/RLS, Datasets 10 KB–500 MB, Real ML Pipelines & Domain APIs)
 
 ```powershell
 cd backend
@@ -710,6 +724,7 @@ cd backend
 cd frontend
 node tests/auth.integration.mjs
 node tests/dataset.integration.mjs
+node tests/phase4.integration.mjs
 npx tsc -b --noEmit
 npm run build
 ```

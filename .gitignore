@@ -1,0 +1,33 @@
+# Frontend dependencies & build outputs
+node_modules/
+frontend/node_modules/
+dist/
+frontend/dist/
+frontend/*.tsbuildinfo
+
+# Environment files (keep .env.example templates)
+.env
+.env.*
+!.env.example
+frontend/.env
+frontend/.env.*
+!frontend/.env.example
+backend/.env
+backend/.env.*
+!backend/.env.example
+
+# Python virtual environments & caches
+backend/.venv/
+backend/venv/
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+
+# Uploaded private datasets, exported models & temporary files
+backend/uploads/*
+!backend/uploads/.gitkeep
+backend/trained_models/*
+!backend/trained_models/.gitkeep
+*.log
+.DS_Store
+Thumbs.db
