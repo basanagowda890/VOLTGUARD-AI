@@ -23,11 +23,12 @@ backend/venv/
 **/*.py[cod]
 **/.pytest_cache/
 
-# Uploaded private datasets, exported models & temporary files
+# Uploaded private datasets, exported models, DB backups & temporary files
 backend/uploads/*
 !backend/uploads/.gitkeep
 backend/trained_models/*
 !backend/trained_models/.gitkeep
+backend/backups/
 *.log
 .DS_Store
 Thumbs.db

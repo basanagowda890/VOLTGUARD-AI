@@ -1,12 +1,14 @@
 import base64
 import gzip
+import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
 import shutil
 import tempfile
+import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 from uuid import UUID, uuid4
 
 import httpx
@@ -467,6 +469,92 @@ def download_dataset_to_tempfile(
         ) from exc
 
 
+_DATASET_CACHE_DIR = Path(tempfile.gettempdir()) / "voltguard_dataset_csv_cache"
+_DATASET_CACHE_MAX_FILES = 3
+_CACHE_LOCKS_GUARD = threading.Lock()
+_CACHE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_cache_lock(key: str) -> threading.Lock:
+    with _CACHE_LOCKS_GUARD:
+        lock = _CACHE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _CACHE_LOCKS[key] = lock
+        return lock
+
+
+def is_cached_dataset_path(file_path: Path) -> bool:
+    """Return True when file_path points inside the managed shared dataset CSV cache."""
+    try:
+        return file_path.resolve().parent == _DATASET_CACHE_DIR.resolve()
+    except Exception:
+        return False
+
+
+def get_feature_cache_path(csv_path: Path, missing_strategy: str) -> Path:
+    """Return the companion extracted-feature cache path inside _DATASET_CACHE_DIR."""
+    safe_strategy = SAFE_FILENAME_RE.sub("_", str(missing_strategy or "median"))[:24]
+    return csv_path.with_name(f"{csv_path.stem}_{safe_strategy}_features.joblib")
+
+
+def invalidate_dataset_cache(storage_path: str) -> None:
+    """Remove a cached CSV and any companion extracted-feature caches when a dataset is deleted."""
+    if not storage_path:
+        return
+    cache_key = hashlib.sha256(storage_path.encode("utf-8")).hexdigest()[:24]
+    cached_file = _DATASET_CACHE_DIR / f"{cache_key}.csv"
+    with _get_cache_lock(cache_key):
+        cached_file.unlink(missing_ok=True)
+        for feat_file in _DATASET_CACHE_DIR.glob(f"{cache_key}_*_features.joblib"):
+            feat_file.unlink(missing_ok=True)
+
+
+def get_or_cache_dataset_csv(
+    storage_path: str,
+    settings: Optional[Settings] = None,
+    *,
+    downloader: Optional[Callable[..., Path]] = None,
+) -> Path:
+    """
+    Download and decompress a private dataset CSV once into a thread-safe LRU temp cache
+    (max 3 datasets) so repeated downloads, consumer charts, and ML runs never stall on
+    150+ second Supabase Storage re-downloads.
+    """
+    if downloader is not None and downloader is not download_dataset_to_tempfile:
+        return downloader(storage_path, settings=settings)
+
+    cache_key = hashlib.sha256(storage_path.encode("utf-8")).hexdigest()[:24]
+    _DATASET_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cached_file = _DATASET_CACHE_DIR / f"{cache_key}.csv"
+    dl_fn = download_dataset_to_tempfile
+
+    with _get_cache_lock(cache_key):
+        if cached_file.exists() and cached_file.stat().st_size > 0:
+            cached_file.touch()
+            return cached_file
+
+        tmp_path = dl_fn(storage_path, settings=settings)
+        try:
+            shutil.move(str(tmp_path), str(cached_file))
+        except Exception:
+            if tmp_path.exists():
+                shutil.copyfile(str(tmp_path), str(cached_file))
+                tmp_path.unlink(missing_ok=True)
+
+        cached_entries = sorted(
+            _DATASET_CACHE_DIR.glob("*.csv"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for stale in cached_entries[_DATASET_CACHE_MAX_FILES:]:
+            stale.unlink(missing_ok=True)
+            for feat_file in _DATASET_CACHE_DIR.glob(f"{stale.stem}_*_features.joblib"):
+                feat_file.unlink(missing_ok=True)
+
+        return cached_file
+
+
 def download_dataset_bytes(
     storage_path: str,
     settings: Optional[Settings] = None,
@@ -484,6 +572,7 @@ def delete_dataset_object(
     settings: Optional[Settings] = None,
 ) -> bool:
     """Delete an object (or all chunk parts + manifest) from private Supabase Storage."""
+    invalidate_dataset_cache(storage_path)
     bucket_name = settings.dataset_storage_bucket if settings else "datasets"
     if storage_path.endswith(MANIFEST_SUFFIX):
         client = get_supabase_service_client(settings)

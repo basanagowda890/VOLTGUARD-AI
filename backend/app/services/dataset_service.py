@@ -16,6 +16,8 @@ from app.integrations.storage import (
     build_dataset_storage_path,
     delete_dataset_object,
     download_dataset_to_tempfile,
+    get_or_cache_dataset_csv,
+    is_cached_dataset_path,
     sanitize_filename,
     upload_dataset_file,
 )
@@ -294,7 +296,11 @@ class DatasetService:
         if not storage_path:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Dataset not found.")
         try:
-            return download_dataset_to_tempfile(storage_path, settings=settings)
+            return get_or_cache_dataset_csv(
+                storage_path,
+                settings=settings,
+                downloader=download_dataset_to_tempfile,
+            )
         except StorageOperationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -338,7 +344,7 @@ class DatasetService:
             self._repo.update_status(dataset_id, "failed", meta, settings=settings)
             raise
         finally:
-            if tmp_path is not None:
+            if tmp_path is not None and not is_cached_dataset_path(tmp_path):
                 tmp_path.unlink(missing_ok=True)
 
         meta["validation_completed_at"] = datetime.now(timezone.utc).isoformat()
@@ -385,7 +391,8 @@ class DatasetService:
                 detail=str(exc),
             ) from exc
         finally:
-            tmp_path.unlink(missing_ok=True)
+            if not is_cached_dataset_path(tmp_path):
+                tmp_path.unlink(missing_ok=True)
 
         updated = self._repo.save_preprocessing(
             dataset_id=dataset_id,
@@ -494,7 +501,7 @@ class DatasetService:
                 detail=f"Dataset processing failed and rolled back cleanly ({type(exc).__name__}).",
             ) from exc
         finally:
-            if tmp_path is not None:
+            if tmp_path is not None and not is_cached_dataset_path(tmp_path):
                 tmp_path.unlink(missing_ok=True)
 
     def list_consumers(

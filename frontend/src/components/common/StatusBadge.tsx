@@ -35,6 +35,13 @@ const STATUS_MAP: Record<string, string> = {
   validating: 'border-cyan-500/30 bg-cyan-500/10 text-cyan-300',
   processing: 'border-violet-500/35 bg-violet-500/10 text-violet-300',
   completed: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400',
+  normal: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400',
+  monitoring: 'border-cyan-500/30 bg-cyan-500/10 text-cyan-300',
+  open: 'border-amber-500/30 bg-amber-500/10 text-amber-300',
+  acknowledged: 'border-blue-500/30 bg-blue-500/10 text-blue-300',
+  escalated: 'border-red-500/35 bg-red-500/10 text-red-400',
+  resolved: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400',
+  dismissed: 'border-slate-600/50 bg-slate-700/30 text-slate-300',
   failed: 'border-red-500/35 bg-red-500/10 text-red-400',
 };
 

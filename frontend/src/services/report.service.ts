@@ -1,4 +1,5 @@
-import { apiClient, normalizeApiError } from './api';
+import { apiClient, extractDownloadErrorMessage, normalizeApiError } from './api';
+import { triggerBlobDownload } from '@/utils/csv';
 
 export type ReportTypeBackend =
   | 'dataset_summary'
@@ -54,7 +55,7 @@ export const reportService = {
   }): Promise<GeneratedReportDTO> {
     try {
       const { data } = await apiClient.post<GeneratedReportDTO>('/reports/generate', payload, {
-        timeout: 60000,
+        timeout: 120000,
       });
       return data;
     } catch (error) {
@@ -66,18 +67,11 @@ export const reportService = {
     try {
       const response = await apiClient.get<Blob>(`/reports/${reportId}/download`, {
         responseType: 'blob',
-        timeout: 60000,
+        timeout: 120000,
       });
-      const blobUrl = window.URL.createObjectURL(response.data);
-      const link = document.createElement('a');
-      link.href = blobUrl;
-      link.setAttribute('download', suggestedFilename);
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.URL.revokeObjectURL(blobUrl);
+      triggerBlobDownload(response.data, suggestedFilename);
     } catch (error) {
-      throw new Error(normalizeApiError(error).message);
+      throw new Error(await extractDownloadErrorMessage(error));
     }
   },
 };

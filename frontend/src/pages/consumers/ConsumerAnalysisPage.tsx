@@ -84,6 +84,8 @@ export const ConsumerAnalysisPage: React.FC = () => {
   const [series, setSeries] = useState<ConsumerConsumptionSeriesDTO | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
+  const [seriesLoading, setSeriesLoading] = useState(false);
+  const [seriesError, setSeriesError] = useState<string | null>(null);
   const [granularity, setGranularity] = useState<SeriesGranularity>('daily');
 
   const loadConsumers = useCallback(async () => {
@@ -118,33 +120,48 @@ export const ConsumerAnalysisPage: React.FC = () => {
     void loadConsumers();
   }, [loadConsumers, refreshWorkspace]);
 
-  const loadSelectedConsumer = useCallback(async (id: string) => {
+  const loadSelectedDetail = useCallback(async (id: string) => {
     if (!id) {
       setDetail(null);
-      setSeries(null);
       return;
     }
     setDetailLoading(true);
     setDetailError(null);
     try {
-      const [detRes, serRes] = await Promise.all([
-        consumerService.getConsumerById(id),
-        consumerService.getConsumerConsumption(id),
-      ]);
+      const detRes = await consumerService.getConsumerById(id);
       setDetail(detRes);
-      setSeries(serRes);
     } catch (err) {
-      setDetailError(err instanceof Error ? err.message : 'Unable to load consumer analytics.');
+      setDetailError(err instanceof Error ? err.message : 'Unable to load consumer details.');
     } finally {
       setDetailLoading(false);
     }
   }, []);
 
-  useEffect(() => {
-    if (selectedConsumerId && (activeTab === 'consumption' || activeTab === 'details')) {
-      void loadSelectedConsumer(selectedConsumerId);
+  const loadSelectedSeries = useCallback(async (id: string) => {
+    if (!id) {
+      setSeries(null);
+      return;
     }
-  }, [activeTab, loadSelectedConsumer, selectedConsumerId]);
+    setSeriesLoading(true);
+    setSeriesError(null);
+    try {
+      const serRes = await consumerService.getConsumerConsumption(id);
+      setSeries(serRes);
+    } catch (err) {
+      setSeriesError(err instanceof Error ? err.message : 'Unable to load consumption series.');
+    } finally {
+      setSeriesLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!selectedConsumerId) return;
+    if (activeTab === 'details') {
+      void loadSelectedDetail(selectedConsumerId);
+    } else if (activeTab === 'consumption') {
+      void loadSelectedSeries(selectedConsumerId);
+    }
+  }, [activeTab, loadSelectedDetail, loadSelectedSeries, selectedConsumerId]);
 
   const handleTabChange = (nextTab: string) => {
     const typed = nextTab as ConsumerTab;
@@ -448,21 +465,23 @@ export const ConsumerAnalysisPage: React.FC = () => {
             </div>
           </div>
 
-          {detailLoading && <LoadingState message="Extracting historical consumption series from CSV..." />}
-          {!detailLoading && detailError && (
+          {seriesLoading && (
+            <LoadingState message="Extracting historical consumption series from CSV (first load caches the dataset)..." />
+          )}
+          {!seriesLoading && seriesError && (
             <ErrorState
               title="Consumption curve unavailable"
-              message={detailError}
-              onRetry={() => void loadSelectedConsumer(selectedConsumerId)}
+              message={seriesError}
+              onRetry={() => void loadSelectedSeries(selectedConsumerId)}
             />
           )}
-          {!detailLoading && !detailError && !series && (
+          {!seriesLoading && !seriesError && !series && (
             <EmptyState
               title="Select a processed consumer"
               description="Choose a consumer from the Consumer List tab to view historical daily, weekly, and monthly consumption trends."
             />
           )}
-          {!detailLoading && !detailError && series && (
+          {!seriesLoading && !seriesError && series && (
             <>
               <ChartCard
                 title={`Historical Consumption (${granularity}) — ${series.consumer_number}`}
@@ -526,7 +545,7 @@ export const ConsumerAnalysisPage: React.FC = () => {
             <ErrorState
               title="Unable to load consumer details"
               message={detailError}
-              onRetry={() => void loadSelectedConsumer(selectedConsumerId)}
+              onRetry={() => void loadSelectedDetail(selectedConsumerId)}
             />
           )}
           {!detailLoading && !detailError && !detail && (

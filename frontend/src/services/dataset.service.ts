@@ -1,4 +1,5 @@
-import { apiClient, normalizeApiError } from './api';
+import { apiClient, extractDownloadErrorMessage, normalizeApiError } from './api';
+import { triggerBlobDownload } from '@/utils/csv';
 
 export type BackendDatasetStatus = 'uploaded' | 'validating' | 'processing' | 'completed' | 'failed';
 export type MissingValueStrategy = 'keep' | 'mean' | 'median' | 'zero';
@@ -379,16 +380,9 @@ export const datasetService = {
         responseType: 'blob',
         timeout: 600000,
       });
-      const blobUrl = window.URL.createObjectURL(response.data);
-      const link = document.createElement('a');
-      link.href = blobUrl;
-      link.setAttribute('download', filename.endsWith('.csv') ? filename : `${filename}.csv`);
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.URL.revokeObjectURL(blobUrl);
+      triggerBlobDownload(response.data, filename.endsWith('.csv') ? filename : `${filename}.csv`);
     } catch (error) {
-      throw new Error(normalizeApiError(error).message);
+      throw new Error(await extractDownloadErrorMessage(error));
     }
   },
 };

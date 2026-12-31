@@ -33,6 +33,7 @@ import { cn } from '@/utils/cn';
 type WarningTab = 'overview' | 'alerts' | 'history';
 
 const SEVERITY_PILL: Record<string, string> = {
+  normal: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400',
   low: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400',
   medium: 'border-amber-500/30 bg-amber-500/10 text-amber-300',
   high: 'border-orange-500/35 bg-orange-500/10 text-orange-300',
@@ -54,6 +55,7 @@ export const EarlyWarningPage: React.FC = () => {
     user?.backendRole === 'investigator';
 
   const [alerts, setAlerts] = useState<EarlyWarningItemDTO[]>([]);
+  const [alertsTotal, setAlertsTotal] = useState<number>(0);
   const [history, setHistory] = useState<EarlyWarningItemDTO[]>([]);
   const [summary, setSummary] = useState<EarlyWarningSummaryDTO | null>(null);
   const [severityFilter, setSeverityFilter] = useState<string>('');
@@ -76,6 +78,7 @@ export const EarlyWarningPage: React.FC = () => {
         }),
       ]);
       setAlerts(activeRes.items);
+      setAlertsTotal(activeRes.total);
       setSummary(activeRes.summary);
       setHistory(histRes.items);
     } catch (err) {
@@ -210,22 +213,54 @@ export const EarlyWarningPage: React.FC = () => {
               <ShieldAlert className="h-4 w-4 text-amber-400" />
               Warnings indicate elevated historical consumption anomalies requiring review, not proof of theft.
             </span>
-            <select
-              value={severityFilter}
-              onChange={(e) => setSeverityFilter(e.target.value)}
-              className="h-9 rounded-lg border border-slate-700/80 bg-[#0A111F] px-3 text-xs text-slate-200 focus:border-blue-500 focus:outline-none"
-            >
-              <option value="">All Severities</option>
-              <option value="critical">Critical</option>
-              <option value="high">High</option>
-              <option value="medium">Medium</option>
-            </select>
+            <div className="flex items-center gap-3">
+              {alerts.length > 0 ? (
+                <span className="text-[11px] text-slate-400">
+                  Showing {alerts.length} of {alertsTotal.toLocaleString()}{' '}
+                  {severityFilter === 'normal'
+                    ? 'normal records (latest run)'
+                    : severityFilter === 'medium'
+                      ? 'medium-risk records (latest run)'
+                      : 'active alerts'}
+                </span>
+              ) : null}
+              <select
+                value={severityFilter}
+                onChange={(e) => setSeverityFilter(e.target.value)}
+                className="h-9 rounded-lg border border-slate-700/80 bg-[#0A111F] px-3 text-xs text-slate-200 focus:border-blue-500 focus:outline-none"
+              >
+                <option value="">All Active Warnings (High & Critical)</option>
+                <option value="critical">Critical</option>
+                <option value="high">High</option>
+                <option value="medium">Medium (Monitoring)</option>
+                <option value="normal">Normal (Low Risk)</option>
+              </select>
+            </div>
           </div>
 
           {alerts.length === 0 ? (
             <EmptyState
-              title="No active early warnings"
-              description="High and critical risk warnings are created automatically when AI Detection flags anomalous consumers."
+              title={
+                severityFilter
+                  ? `No active ${severityFilter}-severity early warnings`
+                  : 'No active early warnings'
+              }
+              description={
+                severityFilter
+                  ? 'Clear the severity filter to view other active High & Critical warnings.'
+                  : 'High and critical risk warnings are created automatically when AI Detection flags anomalous consumers.'
+              }
+              action={
+                severityFilter ? (
+                  <button
+                    type="button"
+                    onClick={() => setSeverityFilter('')}
+                    className="vg-btn-secondary"
+                  >
+                    Show All Severities
+                  </button>
+                ) : undefined
+              }
             />
           ) : (
             <div className="vg-card overflow-hidden">
@@ -266,7 +301,11 @@ export const EarlyWarningPage: React.FC = () => {
                           <StatusBadge status={a.status} />
                         </td>
                         <td className="px-4 py-3">
-                          {canUpdateWarnings ? (
+                          {['normal', 'monitoring'].includes(a.status) ? (
+                            <span className="text-[11px] text-slate-500">
+                              {a.status === 'normal' ? 'Baseline (no alert)' : 'Monitoring (non-critical)'}
+                            </span>
+                          ) : canUpdateWarnings ? (
                             <div className="flex flex-wrap gap-1.5">
                               {a.status === 'open' && (
                                 <button
@@ -316,8 +355,27 @@ export const EarlyWarningPage: React.FC = () => {
           {history.length === 0 ? (
             <div className="p-6">
               <EmptyState
-                title="No resolved warnings in history"
-                description="Resolved and dismissed warnings will appear here for audit compliance."
+                title={
+                  severityFilter
+                    ? `No resolved ${severityFilter}-severity warnings`
+                    : 'No resolved warnings in history'
+                }
+                description={
+                  severityFilter
+                    ? 'Clear the severity filter to inspect all resolved or dismissed warnings.'
+                    : 'Resolved and dismissed warnings will appear here for audit compliance.'
+                }
+                action={
+                  severityFilter ? (
+                    <button
+                      type="button"
+                      onClick={() => setSeverityFilter('')}
+                      className="vg-btn-secondary"
+                    >
+                      Show All Severities
+                    </button>
+                  ) : undefined
+                }
               />
             </div>
           ) : (

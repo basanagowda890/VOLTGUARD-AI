@@ -15,9 +15,9 @@ export interface EarlyWarningItemDTO {
   algorithm: string;
   dataset_name: string;
   warning_type: string;
-  severity: 'low' | 'medium' | 'high' | 'critical';
+  severity: 'normal' | 'low' | 'medium' | 'high' | 'critical';
   description: string;
-  status: EarlyWarningStatusBackend;
+  status: EarlyWarningStatusBackend | 'normal' | 'monitoring';
   created_at: string;
   resolved_at: string | null;
 }

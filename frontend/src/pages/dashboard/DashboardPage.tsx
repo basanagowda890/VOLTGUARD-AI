@@ -16,8 +16,7 @@ import {
   BarChart,
   CartesianGrid,
   Cell,
-  Line,
-  LineChart,
+  Legend,
   Pie,
   PieChart,
   ResponsiveContainer,
@@ -170,32 +169,48 @@ export const DashboardPage: React.FC = () => {
               ) : (
                 <div className="h-[290px] w-full">
                   <ResponsiveContainer width="100%" height="100%">
-                    <LineChart
+                    <BarChart
                       data={overview.consumption_by_dataset}
-                      margin={{ top: 10, right: 16, left: 0, bottom: 0 }}
+                      margin={{ top: 10, right: 20, left: 4, bottom: 0 }}
                     >
                       <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.1)" />
                       <XAxis dataKey="dataset_name" stroke="#64748B" fontSize={11} tickLine={false} />
-                      <YAxis stroke="#64748B" fontSize={11} tickLine={false} />
-                      <Tooltip content={<ChartTooltip valueSuffix=" kWh" />} />
-                      <Line
-                        type="monotone"
-                        dataKey="avg_kwh"
-                        name="Cohort Avg kWh"
+                      <YAxis
+                        yAxisId="avg"
                         stroke="#3B82F6"
-                        strokeWidth={2.5}
-                        dot={{ r: 4 }}
+                        fontSize={11}
+                        tickLine={false}
+                        tickFormatter={(v: number) => `${v} kWh`}
                       />
-                      <Line
-                        type="monotone"
-                        dataKey="max_kwh"
-                        name="Peak Consumer kWh"
+                      <YAxis
+                        yAxisId="peak"
+                        orientation="right"
                         stroke="#06B6D4"
-                        strokeWidth={2}
-                        strokeDasharray="4 4"
-                        dot={{ r: 3 }}
+                        fontSize={11}
+                        tickLine={false}
+                        tickFormatter={(v: number) =>
+                          v >= 1000 ? `${(v / 1000).toFixed(0)}k` : `${v}`
+                        }
                       />
-                    </LineChart>
+                      <Tooltip content={<ChartTooltip valueSuffix=" kWh" />} />
+                      <Legend wrapperStyle={{ fontSize: '11px', color: '#94A3B8' }} />
+                      <Bar
+                        yAxisId="avg"
+                        dataKey="avg_kwh"
+                        name="Cohort Avg kWh (Left Axis)"
+                        fill="#3B82F6"
+                        radius={[6, 6, 0, 0]}
+                        maxBarSize={68}
+                      />
+                      <Bar
+                        yAxisId="peak"
+                        dataKey="max_kwh"
+                        name="Peak Consumer kWh (Right Axis)"
+                        fill="#06B6D4"
+                        radius={[6, 6, 0, 0]}
+                        maxBarSize={68}
+                      />
+                    </BarChart>
                   </ResponsiveContainer>
                 </div>
               )}

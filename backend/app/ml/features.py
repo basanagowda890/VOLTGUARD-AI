@@ -1,3 +1,4 @@
+import csv
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -258,27 +259,44 @@ def extract_consumer_series_from_csv(
     chunk_rows: int = 5000,
 ) -> dict[str, Any]:
     """Read genuine historical daily/weekly/monthly consumption series for one consumer."""
-    meta, chunk_iter = _iter_csv_chunks(file_path, chunk_rows=chunk_rows)
-    cons_col, _flag_col, consumption_cols, _fmt, format_errors = _resolve_sgcc_columns(
-        meta.headers, column_mapping=column_mapping
-    )
-    if format_errors or cons_col is None:
-        return {"daily": [], "weekly": [], "monthly": [], "total_points": 0}
+    _ = chunk_rows  # Kept for signature compatibility; fast single-pass csv.reader needs no chunk DF allocation.
+    target_cid = consumer_number.strip()
+    target_row: Optional[list[str]] = None
+    headers: list[str] = []
+    cons_col: Optional[str] = None
+    consumption_cols: list[str] = []
 
-    target_row: Optional[pd.Series] = None
-    for _start, df in chunk_iter:
-        matches = df[df[cons_col].fillna("").astype(str).str.strip() == consumer_number]
-        if len(matches) > 0:
-            target_row = matches.iloc[0]
+    for enc in ("utf-8-sig", "utf-8", "latin-1"):
+        try:
+            with file_path.open("r", encoding=enc, newline="") as fh:
+                reader = csv.reader(fh)
+                headers = [str(h).strip() for h in next(reader, [])]
+                if not headers:
+                    return {"daily": [], "weekly": [], "monthly": [], "total_points": 0}
+                cons_col, _flag_col, consumption_cols, _fmt, format_errors = _resolve_sgcc_columns(
+                    headers, column_mapping=column_mapping
+                )
+                if format_errors or cons_col is None:
+                    return {"daily": [], "weekly": [], "monthly": [], "total_points": 0}
+                cons_idx = headers.index(cons_col)
+                for row in reader:
+                    if cons_idx < len(row) and row[cons_idx].strip() == target_cid:
+                        target_row = row
+                        break
             break
+        except UnicodeDecodeError:
+            continue
 
     if target_row is None:
         return {"daily": [], "weekly": [], "monthly": [], "total_points": 0}
 
+    col_index_map = {col: idx for idx, col in enumerate(headers)}
     daily_points: list[dict[str, Any]] = []
     valid_values: list[float] = []
+    row_len = len(target_row)
     for col in consumption_cols:
-        raw_val = str(target_row[col] if target_row[col] is not None else "").strip()
+        c_idx = col_index_map.get(col)
+        raw_val = target_row[c_idx].strip() if (c_idx is not None and c_idx < row_len) else ""
         if raw_val.lower() in MISSING_TOKENS:
             kwh_val: Optional[float] = None
         else:

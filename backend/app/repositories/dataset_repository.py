@@ -1,6 +1,7 @@
+from datetime import datetime, timezone
 import json
 from typing import Any, Optional
-from uuid import UUID
+from uuid import UUID, uuid4
 from psycopg.rows import dict_row
 
 from app.core.config import Settings
@@ -19,7 +20,56 @@ class DatasetDeleteRestrictedError(RuntimeError):
 
 
 class DatasetRepository:
-    """PostgreSQL repository for datasets, dataset_columns, and batched consumer inserts."""
+    """PostgreSQL repository for consolidated datasets (with columns_metadata JSONB) and batched consumers."""
+
+    @staticmethod
+    def _normalize_columns_payload(
+        dataset_id: UUID,
+        columns_metadata: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        normalized: list[dict[str, Any]] = []
+        for col in columns_metadata:
+            normalized.append(
+                {
+                    "id": str(col.get("id") or uuid4()),
+                    "dataset_id": str(dataset_id),
+                    "column_name": str(col["column_name"]),
+                    "data_type": str(col.get("data_type") or "text"),
+                    "is_required": bool(col.get("is_required", False)),
+                    "missing_count": int(col.get("missing_count", 0)),
+                    "metadata": dict(col.get("metadata") or {}),
+                    "created_at": str(col.get("created_at") or now_iso),
+                }
+            )
+        return normalized
+
+    @staticmethod
+    def _parse_columns_schemas(
+        dataset_id: UUID,
+        raw_columns: Any,
+    ) -> list[DatasetColumnSchema]:
+        if not isinstance(raw_columns, list):
+            return []
+        ordered = sorted(
+            raw_columns,
+            key=lambda c: (not bool(c.get("is_required", False)), str(c.get("column_name", ""))),
+        )
+        return [
+            DatasetColumnSchema.model_validate(
+                {
+                    "id": c.get("id") or uuid4(),
+                    "dataset_id": c.get("dataset_id") or dataset_id,
+                    "column_name": c.get("column_name", ""),
+                    "data_type": c.get("data_type", "text"),
+                    "is_required": bool(c.get("is_required", False)),
+                    "missing_count": int(c.get("missing_count", 0)),
+                    "metadata": c.get("metadata") or {},
+                    "created_at": c.get("created_at") or datetime.now(timezone.utc),
+                }
+            )
+            for c in ordered
+        ]
 
     def create_dataset(
         self,
@@ -41,33 +91,24 @@ class DatasetRepository:
         columns_metadata: list[dict[str, Any]],
         settings: Optional[Settings] = None,
     ) -> DatasetDetailResponse:
+        normalized_cols = self._normalize_columns_payload(dataset_id, columns_metadata)
         insert_dataset_sql = """
             INSERT INTO public.datasets (
                 id, name, original_filename, storage_path, file_type, file_size,
                 total_consumers, total_records, status, uploaded_by,
-                validation_summary, quality_report, preprocessing_config, processing_metadata
+                validation_summary, quality_report, preprocessing_config,
+                processing_metadata, columns_metadata
             )
             VALUES (
                 %s::uuid, %s, %s, %s, %s, %s,
                 %s, %s, %s, %s::uuid,
-                %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb
+                %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb
             )
             RETURNING id, name, original_filename, file_type, file_size,
                       total_consumers, total_records, status, uploaded_by,
                       uploaded_at, created_at, updated_at,
                       validation_summary, quality_report, preprocessing_config,
-                      preprocessing_summary, processing_metadata;
-        """
-        insert_col_sql = """
-            INSERT INTO public.dataset_columns (
-                dataset_id, column_name, data_type, is_required, missing_count, metadata
-            )
-            VALUES (%s::uuid, %s, %s, %s, %s, %s::jsonb)
-            ON CONFLICT (dataset_id, column_name) DO UPDATE
-            SET data_type = EXCLUDED.data_type,
-                is_required = EXCLUDED.is_required,
-                missing_count = EXCLUDED.missing_count,
-                metadata = EXCLUDED.metadata;
+                      preprocessing_summary, processing_metadata, columns_metadata;
         """
         with get_postgres_connection(settings) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
@@ -88,39 +129,16 @@ class DatasetRepository:
                         json.dumps(quality_report),
                         json.dumps(preprocessing_config),
                         json.dumps(processing_metadata),
+                        json.dumps(normalized_cols),
                     ),
                 )
                 ds_row = cur.fetchone()
-                if columns_metadata:
-                    cur.executemany(
-                        insert_col_sql,
-                        [
-                            (
-                                str(dataset_id),
-                                col["column_name"],
-                                col["data_type"],
-                                bool(col["is_required"]),
-                                int(col["missing_count"]),
-                                json.dumps(col["metadata"]),
-                            )
-                            for col in columns_metadata
-                        ],
-                    )
-                cur.execute(
-                    """
-                    SELECT id, dataset_id, column_name, data_type, is_required, missing_count, metadata, created_at
-                    FROM public.dataset_columns
-                    WHERE dataset_id = %s::uuid
-                    ORDER BY is_required DESC, column_name ASC;
-                    """,
-                    (str(dataset_id),),
-                )
-                col_rows = cur.fetchall()
             conn.commit()
 
+        cols_out = self._parse_columns_schemas(dataset_id, ds_row.get("columns_metadata") if ds_row else [])
         return DatasetDetailResponse(
             **DatasetSummaryResponse.model_validate(ds_row).model_dump(),
-            columns=[DatasetColumnSchema.model_validate(c) for c in col_rows],
+            columns=cols_out,
         )
 
     def get_storage_path(self, dataset_id: UUID, settings: Optional[Settings] = None) -> Optional[str]:
@@ -176,16 +194,10 @@ class DatasetRepository:
                    total_consumers, total_records, status, uploaded_by,
                    uploaded_at, created_at, updated_at,
                    validation_summary, quality_report, preprocessing_config,
-                   preprocessing_summary, processing_metadata
+                   preprocessing_summary, processing_metadata, columns_metadata
             FROM public.datasets
             WHERE id = %s::uuid
             LIMIT 1;
-        """
-        col_sql = """
-            SELECT id, dataset_id, column_name, data_type, is_required, missing_count, metadata, created_at
-            FROM public.dataset_columns
-            WHERE dataset_id = %s::uuid
-            ORDER BY is_required DESC, column_name ASC;
         """
         with get_postgres_connection(settings) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
@@ -193,12 +205,11 @@ class DatasetRepository:
                 ds_row = cur.fetchone()
                 if not ds_row:
                     return None
-                cur.execute(col_sql, (str(dataset_id),))
-                col_rows = cur.fetchall()
 
+        cols_out = self._parse_columns_schemas(dataset_id, ds_row.get("columns_metadata"))
         return DatasetDetailResponse(
             **DatasetSummaryResponse.model_validate(ds_row).model_dump(),
-            columns=[DatasetColumnSchema.model_validate(c) for c in col_rows],
+            columns=cols_out,
         )
 
     def update_status(
@@ -233,6 +244,7 @@ class DatasetRepository:
         columns_metadata: list[dict[str, Any]],
         settings: Optional[Settings] = None,
     ) -> Optional[DatasetDetailResponse]:
+        normalized_cols = self._normalize_columns_payload(dataset_id, columns_metadata)
         update_sql = """
             UPDATE public.datasets
             SET status = %s,
@@ -240,20 +252,9 @@ class DatasetRepository:
                 total_records = %s,
                 validation_summary = %s::jsonb,
                 quality_report = %s::jsonb,
-                processing_metadata = %s::jsonb
+                processing_metadata = %s::jsonb,
+                columns_metadata = %s::jsonb
             WHERE id = %s::uuid;
-        """
-        delete_cols_sql = "DELETE FROM public.dataset_columns WHERE dataset_id = %s::uuid;"
-        insert_col_sql = """
-            INSERT INTO public.dataset_columns (
-                dataset_id, column_name, data_type, is_required, missing_count, metadata
-            )
-            VALUES (%s::uuid, %s, %s, %s, %s, %s::jsonb)
-            ON CONFLICT (dataset_id, column_name) DO UPDATE
-            SET data_type = EXCLUDED.data_type,
-                is_required = EXCLUDED.is_required,
-                missing_count = EXCLUDED.missing_count,
-                metadata = EXCLUDED.metadata;
         """
         with get_postgres_connection(settings) as conn:
             with conn.cursor() as cur:
@@ -266,25 +267,10 @@ class DatasetRepository:
                         json.dumps(validation_summary),
                         json.dumps(quality_report),
                         json.dumps(processing_metadata),
+                        json.dumps(normalized_cols),
                         str(dataset_id),
                     ),
                 )
-                cur.execute(delete_cols_sql, (str(dataset_id),))
-                if columns_metadata:
-                    cur.executemany(
-                        insert_col_sql,
-                        [
-                            (
-                                str(dataset_id),
-                                col["column_name"],
-                                col["data_type"],
-                                bool(col["is_required"]),
-                                int(col["missing_count"]),
-                                json.dumps(col["metadata"]),
-                            )
-                            for col in columns_metadata
-                        ],
-                    )
             conn.commit()
         return self.get_dataset_by_id(dataset_id, settings=settings)
 
@@ -491,7 +477,6 @@ class DatasetRepository:
                     )
 
                 cur.execute("DELETE FROM public.consumers WHERE dataset_id = %s::uuid;", (str(dataset_id),))
-                cur.execute("DELETE FROM public.dataset_columns WHERE dataset_id = %s::uuid;", (str(dataset_id),))
                 cur.execute("DELETE FROM public.datasets WHERE id = %s::uuid;", (str(dataset_id),))
             conn.commit()
         return storage_path

@@ -45,7 +45,8 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setDatasets(items);
       setActiveDatasetId((prev) => {
         if (prev && items.some((d) => d.id === prev)) return prev;
-        return items[0]?.id ?? '';
+        const preferred = items.find((d) => d.status === 'completed') ?? items[0];
+        return preferred?.id ?? '';
       });
     }
 

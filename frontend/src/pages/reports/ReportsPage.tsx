@@ -187,11 +187,13 @@ export const ReportsPage: React.FC = () => {
                   className="h-9 w-full rounded-lg border border-slate-700/80 bg-[#0A111F] px-2.5 text-slate-100"
                 >
                   <option value="">Most Recent Completed Run</option>
-                  {runs.map((r) => (
-                    <option key={r.id} value={r.id}>
-                      {r.dataset_name} — {r.algorithm} ({r.suspicious_consumers} flagged)
-                    </option>
-                  ))}
+                  {runs
+                    .filter((r) => r.status === 'completed')
+                    .map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.dataset_name} — {r.algorithm} ({r.suspicious_consumers} flagged)
+                      </option>
+                    ))}
                 </select>
               </div>
             )}

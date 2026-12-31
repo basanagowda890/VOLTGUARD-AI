@@ -41,11 +41,4 @@ def get_dashboard_overview(
     _user: ProfileResponse = Depends(require_authenticated_profile),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
-    summary = _repo.get_dashboard_summary(settings=settings)
-    analytics = _repo.get_dashboard_analytics(settings=settings)
-    activity = _repo.get_recent_activity(limit=12, settings=settings)
-    return {
-        "summary": summary,
-        **analytics,
-        "recent_activity": activity,
-    }
+    return _repo.get_dashboard_overview_bundle(limit=12, settings=settings)

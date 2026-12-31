@@ -19,16 +19,11 @@ client = TestClient(app)
 REQUIRED_TABLES = [
     "profiles",
     "datasets",
-    "dataset_columns",
     "consumers",
-    "consumer_locations",
+    "model_versions",
     "detection_runs",
     "detection_results",
-    "early_warnings",
-    "model_versions",
-    "model_evaluations",
     "investigations",
-    "investigation_notes",
     "generated_reports",
 ]
 
@@ -68,8 +63,9 @@ def test_phase2_schema_tables_rls_triggers_and_buckets() -> None:
                 """
             )
             existing_tables = {row[0] for row in cur.fetchall()}
-            for table in REQUIRED_TABLES:
-                assert table in existing_tables, f"Missing table: {table}"
+            assert existing_tables == set(REQUIRED_TABLES), (
+                f"Expected exact 8-table schema {REQUIRED_TABLES}, got {sorted(existing_tables)}"
+            )
 
             cur.execute(
                 """

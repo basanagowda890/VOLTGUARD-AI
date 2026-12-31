@@ -6,6 +6,7 @@ from fastapi.responses import StreamingResponse
 
 from app.core.config import Settings, get_settings
 from app.core.security import require_authenticated_profile, require_roles
+from app.integrations.storage import is_cached_dataset_path
 from app.schemas.dataset import (
     DatasetDetailResponse,
     DatasetProcessRequest,
@@ -135,7 +136,8 @@ def download_dataset_csv(
                 while chunk := fh.read(65536):
                     yield chunk
         finally:
-            path.unlink(missing_ok=True)
+            if not is_cached_dataset_path(path):
+                path.unlink(missing_ok=True)
 
     return StreamingResponse(
         iter_file(tmp_path),

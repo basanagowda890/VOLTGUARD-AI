@@ -447,7 +447,6 @@ def test_dataset_upload_validation_rbac_batch_processing_pagination_and_delete(m
                 with conn.cursor() as cur:
                     cur.execute("DELETE FROM public.detection_runs WHERE dataset_id = %s::uuid;", (leftover_id,))
                     cur.execute("DELETE FROM public.consumers WHERE dataset_id = %s::uuid;", (leftover_id,))
-                    cur.execute("DELETE FROM public.dataset_columns WHERE dataset_id = %s::uuid;", (leftover_id,))
                     cur.execute("DELETE FROM public.datasets WHERE id = %s::uuid;", (leftover_id,))
                 conn.commit()
         _delete_test_user_from_db(settings, analyst_id)
@@ -722,7 +721,6 @@ def test_live_10mb_supabase_storage_validation_preprocessing_and_batch_db(monkey
             with get_postgres_connection(settings) as conn:
                 with conn.cursor() as cur:
                     cur.execute("DELETE FROM public.consumers WHERE dataset_id = %s::uuid;", (created_id,))
-                    cur.execute("DELETE FROM public.dataset_columns WHERE dataset_id = %s::uuid;", (created_id,))
                     cur.execute("DELETE FROM public.datasets WHERE id = %s::uuid;", (created_id,))
                 conn.commit()
         _delete_test_user_from_db(settings, admin_id)

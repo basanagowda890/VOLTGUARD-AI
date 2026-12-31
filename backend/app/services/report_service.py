@@ -123,6 +123,13 @@ class ReportService:
                     detail="No AI detection runs found. Execute detection before generating this report.",
                 )
 
+            completed_runs = [r for r in runs if r.get("status") == "completed"]
+            if not completed_runs:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="No completed AI detection runs found. Execute detection before generating this report.",
+                )
+
             if rtype == "detection_summary":
                 title = "VoltGuard AI - Detection Runs Summary Report"
                 headers = ["Run ID", "Dataset", "Algorithm", "Status", "Total Consumers", "Suspicious Flagged", "Duration (s)"]
@@ -141,7 +148,7 @@ class ReportService:
                 summary = {"run_count": len(runs), "report_type": rtype}
                 return title, headers, rows, summary
 
-            target_run_id = payload.detection_run_id or UUID(str(runs[0]["id"]))
+            target_run_id = payload.detection_run_id or UUID(str(completed_runs[0]["id"]))
             results, total_res = self._workflow_repo.list_detection_results(
                 limit=5000,
                 offset=0,

@@ -71,25 +71,7 @@ def _cleanup_test_entities(dataset_id: UUID | None, user_id: UUID, artifact_path
                 )
                 cur.execute(
                     """
-                    DELETE FROM public.investigation_notes
-                    WHERE investigation_id IN (
-                        SELECT i.id FROM public.investigations i
-                        JOIN public.consumers c ON c.id = i.consumer_id
-                        WHERE c.dataset_id = %s::uuid
-                    );
-                    """,
-                    (str(dataset_id),),
-                )
-                cur.execute(
-                    """
                     DELETE FROM public.investigations
-                    WHERE consumer_id IN (SELECT id FROM public.consumers WHERE dataset_id = %s::uuid);
-                    """,
-                    (str(dataset_id),),
-                )
-                cur.execute(
-                    """
-                    DELETE FROM public.early_warnings
                     WHERE consumer_id IN (SELECT id FROM public.consumers WHERE dataset_id = %s::uuid);
                     """,
                     (str(dataset_id),),
@@ -104,13 +86,6 @@ def _cleanup_test_entities(dataset_id: UUID | None, user_id: UUID, artifact_path
                 cur.execute("DELETE FROM public.detection_runs WHERE dataset_id = %s::uuid;", (str(dataset_id),))
                 cur.execute(
                     """
-                    DELETE FROM public.model_evaluations
-                    WHERE model_version_id IN (SELECT id FROM public.model_versions WHERE training_dataset_id = %s::uuid);
-                    """,
-                    (str(dataset_id),),
-                )
-                cur.execute(
-                    """
                     SELECT model_file_path FROM public.model_versions
                     WHERE training_dataset_id = %s::uuid AND model_file_path IS NOT NULL;
                     """,
@@ -120,15 +95,7 @@ def _cleanup_test_entities(dataset_id: UUID | None, user_id: UUID, artifact_path
                     if row[0] and row[0] not in artifact_paths:
                         artifact_paths.append(row[0])
                 cur.execute("DELETE FROM public.model_versions WHERE training_dataset_id = %s::uuid;", (str(dataset_id),))
-                cur.execute(
-                    """
-                    DELETE FROM public.consumer_locations
-                    WHERE consumer_id IN (SELECT id FROM public.consumers WHERE dataset_id = %s::uuid);
-                    """,
-                    (str(dataset_id),),
-                )
                 cur.execute("DELETE FROM public.consumers WHERE dataset_id = %s::uuid;", (str(dataset_id),))
-                cur.execute("DELETE FROM public.dataset_columns WHERE dataset_id = %s::uuid;", (str(dataset_id),))
                 cur.execute("DELETE FROM public.datasets WHERE id = %s::uuid;", (str(dataset_id),))
             cur.execute("DELETE FROM auth.users WHERE id = %s::uuid;", (str(user_id),))
         conn.commit()

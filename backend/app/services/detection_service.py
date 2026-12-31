@@ -3,11 +3,18 @@ import time
 from typing import Any, Optional
 from uuid import UUID
 
+import joblib
 from fastapi import HTTPException, status
 
 from app.core.config import Settings
 from app.core.logging import logger
-from app.integrations.storage import StorageOperationError, download_dataset_to_tempfile
+from app.integrations.storage import (
+    StorageOperationError,
+    download_dataset_to_tempfile,
+    get_feature_cache_path,
+    get_or_cache_dataset_csv,
+    is_cached_dataset_path,
+)
 from app.ml.anomaly_detection.detectors import (
     run_isolation_forest,
     run_local_outlier_factor,
@@ -43,24 +50,73 @@ class DetectionService:
         self._dataset_repo = dataset_repo or DatasetRepository()
         self._workflow_repo = workflow_repo or WorkflowRepository()
 
+    def _ensure_dataset_has_consumers(self, *, dataset: Any, dataset_id: UUID, settings: Settings) -> None:
+        if dataset.status == "completed" and (dataset.total_consumers or 0) > 0:
+            return
+        sample_items, total_consumers = self._dataset_repo.list_dataset_consumers(
+            dataset_id=dataset_id,
+            limit=1,
+            offset=0,
+            settings=settings,
+        )
+        if total_consumers == 0 or not sample_items:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Dataset has no processed consumer records yet. Process the dataset first.",
+            )
+
     def load_dataset_features(
         self,
         *,
         dataset_id: UUID,
         missing_strategy: str,
-        consumer_records: list[dict[str, Any]],
+        consumer_records: Optional[list[dict[str, Any]]],
         settings: Settings,
     ) -> ExtractedFeatureMatrix:
         storage_path = self._dataset_repo.get_storage_path(dataset_id, settings=settings)
         tmp_path: Optional[Path] = None
         if storage_path:
             try:
-                tmp_path = download_dataset_to_tempfile(storage_path, settings=settings)
-                return extract_features_from_csv_file(
+                tmp_path = get_or_cache_dataset_csv(
+                    storage_path,
+                    settings=settings,
+                    downloader=download_dataset_to_tempfile,
+                )
+                csv_size = tmp_path.stat().st_size if tmp_path.exists() else -1
+                if is_cached_dataset_path(tmp_path) and csv_size > 0:
+                    feat_cache_path = get_feature_cache_path(tmp_path, missing_strategy)
+                    if feat_cache_path.exists():
+                        try:
+                            cached_payload = joblib.load(feat_cache_path)
+                            if (
+                                isinstance(cached_payload, dict)
+                                and cached_payload.get("source_size") == csv_size
+                                and isinstance(cached_payload.get("matrix"), ExtractedFeatureMatrix)
+                            ):
+                                return cached_payload["matrix"]
+                        except Exception:
+                            feat_cache_path.unlink(missing_ok=True)
+
+                matrix = extract_features_from_csv_file(
                     tmp_path,
                     missing_strategy=missing_strategy,
                     chunk_rows=settings.csv_chunk_rows,
                 )
+                if is_cached_dataset_path(tmp_path) and csv_size > 0:
+                    try:
+                        feat_cache_path = get_feature_cache_path(tmp_path, missing_strategy)
+                        joblib.dump(
+                            {"source_size": csv_size, "matrix": matrix},
+                            feat_cache_path,
+                            compress=3,
+                        )
+                    except Exception as cache_exc:
+                        logger.warning(
+                            "Could not write extracted feature cache for dataset %s (%s).",
+                            dataset_id,
+                            type(cache_exc).__name__,
+                        )
+                return matrix
             except StorageOperationError as exc:
                 logger.warning(
                     "Stored CSV unavailable for dataset %s (%s); falling back to processed consumer aggregates.",
@@ -68,10 +124,19 @@ class DetectionService:
                     type(exc).__name__,
                 )
             finally:
-                if tmp_path is not None:
+                if tmp_path is not None and not is_cached_dataset_path(tmp_path):
                     tmp_path.unlink(missing_ok=True)
 
-        return extract_features_from_consumer_records(consumer_records)
+        records = consumer_records
+        if records is None:
+            consumer_items, _ = self._dataset_repo.list_dataset_consumers(
+                dataset_id=dataset_id,
+                limit=100000,
+                offset=0,
+                settings=settings,
+            )
+            records = [item.model_dump() for item in consumer_items]
+        return extract_features_from_consumer_records(records)
 
     @staticmethod
     def _build_risk_breakdown(results: list[dict[str, Any]]) -> dict[str, int]:
@@ -107,19 +172,12 @@ class DetectionService:
                 detail="A detection run with this algorithm is already in progress for the selected dataset.",
             )
 
-        consumer_items, total_consumers = self._dataset_repo.list_dataset_consumers(
+        self._ensure_dataset_has_consumers(
+            dataset=dataset,
             dataset_id=payload.dataset_id,
-            limit=100000,
-            offset=0,
             settings=settings,
         )
-        if total_consumers == 0 or not consumer_items:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Dataset has no processed consumer records yet. Process the dataset first.",
-            )
 
-        consumer_records = [item.model_dump() for item in consumer_items]
         prep_cfg = dataset.preprocessing_config or {}
         missing_strategy = str(prep_cfg.get("missing_value_strategy") or "median")
         if missing_strategy == "keep":
@@ -145,7 +203,7 @@ class DetectionService:
                 else self.load_dataset_features(
                     dataset_id=payload.dataset_id,
                     missing_strategy=missing_strategy,
-                    consumer_records=consumer_records,
+                    consumer_records=None,
                     settings=settings,
                 )
             )
@@ -283,17 +341,11 @@ class DetectionService:
                 detail="Selected model version does not have a saved .joblib artifact.",
             )
 
-        consumer_items, total_consumers = self._dataset_repo.list_dataset_consumers(
+        self._ensure_dataset_has_consumers(
+            dataset=dataset,
             dataset_id=payload.dataset_id,
-            limit=100000,
-            offset=0,
             settings=settings,
         )
-        if total_consumers == 0 or not consumer_items:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Dataset has no processed consumer records yet. Process the dataset first.",
-            )
 
         algorithm = str(model_ver["algorithm"])
         if self._workflow_repo.has_active_detection_run(
@@ -332,7 +384,7 @@ class DetectionService:
                 else self.load_dataset_features(
                     dataset_id=payload.dataset_id,
                     missing_strategy=missing_strategy,
-                    consumer_records=[item.model_dump() for item in consumer_items],
+                    consumer_records=None,
                     settings=settings,
                 )
             )

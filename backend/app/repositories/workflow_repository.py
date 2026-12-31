@@ -1,6 +1,7 @@
 import json
+from datetime import datetime, timezone
 from typing import Any, Optional
-from uuid import UUID
+from uuid import UUID, uuid4
 from psycopg.rows import dict_row
 
 from app.core.config import Settings
@@ -21,6 +22,19 @@ class WorkflowRepository:
         algorithm: str,
         settings: Optional[Settings] = None,
     ) -> bool:
+        expire_stale_sql = """
+            UPDATE public.detection_runs
+            SET status = 'failed',
+                completed_at = timezone('utc', now()),
+                error_details = COALESCE(
+                    error_details,
+                    'Automatically closed after exceeding 15-minute execution timeout.'
+                )
+            WHERE dataset_id = %s::uuid
+              AND algorithm = %s
+              AND status = 'running'
+              AND started_at < timezone('utc', now()) - INTERVAL '15 minutes';
+        """
         sql = """
             SELECT EXISTS(
                 SELECT 1
@@ -32,8 +46,11 @@ class WorkflowRepository:
         """
         with get_postgres_connection(settings) as conn:
             with conn.cursor() as cur:
+                cur.execute(expire_stale_sql, (str(dataset_id), algorithm))
                 cur.execute(sql, (str(dataset_id), algorithm))
-                return bool(cur.fetchone()[0])
+                active = bool(cur.fetchone()[0])
+            conn.commit()
+        return active
 
     def create_detection_run_started(
         self,
@@ -131,12 +148,13 @@ class WorkflowRepository:
         res_labels: list[str] = []
         res_expls: list[str] = []
 
-        warn_cids: list[str] = []
-        warn_types: list[str] = []
-        warn_sevs: list[str] = []
-        warn_descs: list[str] = []
+        w_types: list[Optional[str]] = []
+        w_sevs: list[Optional[str]] = []
+        w_descs: list[Optional[str]] = []
+        w_statuses: list[Optional[str]] = []
 
         suspicious_count = 0
+        warning_count = 0
         run_id_str = str(run_id)
 
         for item in scored_results:
@@ -158,27 +176,45 @@ class WorkflowRepository:
                     if reasons
                     else "Elevated historical consumption anomaly requiring human verification."
                 )
-                warn_cids.append(c_uuid)
-                warn_types.append(f"{algorithm} ({item['risk_level']} risk)")
-                warn_sevs.append(str(item["risk_level"]))
-                warn_descs.append(str(desc))
+                w_types.append(f"{algorithm} ({item['risk_level']} risk)")
+                w_sevs.append(str(item["risk_level"]))
+                w_descs.append(str(desc))
+                w_statuses.append("open")
+                warning_count += 1
+            else:
+                w_types.append(None)
+                w_sevs.append(None)
+                w_descs.append(None)
+                w_statuses.append(None)
 
         insert_res_sql = """
             INSERT INTO public.detection_results (
                 detection_run_id, consumer_id, anomaly_score, risk_level,
-                predicted_label, explanation, investigation_status
+                predicted_label, explanation, investigation_status,
+                warning_type, warning_severity, warning_description,
+                warning_status, warning_created_at
             )
-            SELECT %s::uuid, cid, score, r_lvl, p_lbl, expl::jsonb, 'pending'
-            FROM unnest(%s::uuid[], %s::float8[], %s::text[], %s::text[], %s::text[])
-                 AS t(cid, score, r_lvl, p_lbl, expl)
+            SELECT %s::uuid, cid, score, r_lvl, p_lbl, expl::jsonb, 'pending',
+                   w_type, w_sev, w_desc, w_status,
+                   CASE WHEN w_status IS NOT NULL THEN timezone('utc', now()) ELSE NULL END
+            FROM unnest(
+                %s::uuid[], %s::float8[], %s::text[], %s::text[], %s::text[],
+                %s::text[], %s::text[], %s::text[], %s::text[]
+            ) AS t(cid, score, r_lvl, p_lbl, expl, w_type, w_sev, w_desc, w_status)
             ON CONFLICT (detection_run_id, consumer_id) DO UPDATE
             SET anomaly_score = EXCLUDED.anomaly_score,
                 risk_level = EXCLUDED.risk_level,
                 predicted_label = EXCLUDED.predicted_label,
-                explanation = EXCLUDED.explanation;
+                explanation = EXCLUDED.explanation,
+                warning_type = EXCLUDED.warning_type,
+                warning_severity = EXCLUDED.warning_severity,
+                warning_description = EXCLUDED.warning_description,
+                warning_status = COALESCE(public.detection_results.warning_status, EXCLUDED.warning_status),
+                warning_created_at = COALESCE(public.detection_results.warning_created_at, EXCLUDED.warning_created_at);
         """
-        for start in range(0, len(res_cids), batch_size):
-            end = start + batch_size
+        effective_batch = max(int(batch_size or 1000), 5000)
+        for start in range(0, len(res_cids), effective_batch):
+            end = start + effective_batch
             cur.execute(
                 insert_res_sql,
                 (
@@ -188,32 +224,14 @@ class WorkflowRepository:
                     res_risks[start:end],
                     res_labels[start:end],
                     res_expls[start:end],
+                    w_types[start:end],
+                    w_sevs[start:end],
+                    w_descs[start:end],
+                    w_statuses[start:end],
                 ),
             )
 
-        if warn_cids:
-            insert_warn_sql = """
-                INSERT INTO public.early_warnings (
-                    consumer_id, detection_run_id, warning_type, severity, description, status
-                )
-                SELECT cid, %s::uuid, w_type, sev, descr, 'open'
-                FROM unnest(%s::uuid[], %s::text[], %s::text[], %s::text[])
-                     AS t(cid, w_type, sev, descr);
-            """
-            for start in range(0, len(warn_cids), batch_size):
-                end = start + batch_size
-                cur.execute(
-                    insert_warn_sql,
-                    (
-                        run_id_str,
-                        warn_cids[start:end],
-                        warn_types[start:end],
-                        warn_sevs[start:end],
-                        warn_descs[start:end],
-                    ),
-                )
-
-        return len(res_cids), suspicious_count, len(warn_cids)
+        return len(res_cids), suspicious_count, warning_count
 
     def save_detection_artifacts_and_results(
         self,
@@ -236,9 +254,18 @@ class WorkflowRepository:
         settings: Optional[Settings] = None,
     ) -> dict[str, Any]:
         """
-        Atomically register model_version, model_evaluation, batch-insert detection_results,
-        generate batch early_warnings for high/critical records, and mark detection_run completed.
+        Atomically register model_version with consolidated evaluation metrics,
+        batch-insert detection_results (with embedded high/critical warning fields),
+        and mark detection_run completed.
         """
+        evaluated_at = datetime.now(timezone.utc)
+        acc_val = metrics.get("accuracy") if metrics else None
+        prec_val = metrics.get("precision") if metrics else None
+        rec_val = metrics.get("recall") if metrics else None
+        f1_val = metrics.get("f1_score") if metrics else None
+        roc_val = metrics.get("roc_auc") if metrics else None
+        cm_val = metrics.get("confusion_matrix", {}) if metrics else {}
+
         with get_postgres_connection(settings) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 if not version_str:
@@ -257,17 +284,38 @@ class WorkflowRepository:
                     """,
                     (algorithm, str(dataset_id)),
                 )
+                model_version_id = uuid4()
+                eval_entry = {
+                    "id": str(model_version_id),
+                    "accuracy": acc_val,
+                    "precision": prec_val,
+                    "recall": rec_val,
+                    "f1_score": f1_val,
+                    "roc_auc": roc_val,
+                    "confusion_matrix": cm_val,
+                    "evaluation_details": evaluation_details,
+                    "evaluated_at": evaluated_at.isoformat(),
+                }
                 cur.execute(
                     """
                     INSERT INTO public.model_versions (
-                        model_name, algorithm, version, model_file_path,
+                        id, model_name, algorithm, version, model_file_path,
                         training_dataset_id, is_active, is_supervised,
-                        hyperparameters, feature_columns
+                        hyperparameters, feature_columns,
+                        accuracy, precision, recall, f1_score, roc_auc,
+                        confusion_matrix, evaluation_details, evaluation_history, evaluated_at
                     )
-                    VALUES (%s, %s, %s, %s, %s::uuid, TRUE, %s, %s::jsonb, %s::jsonb)
+                    VALUES (
+                        %s::uuid, %s, %s, %s, %s,
+                        %s::uuid, TRUE, %s,
+                        %s::jsonb, %s::jsonb,
+                        %s, %s, %s, %s, %s,
+                        %s::jsonb, %s::jsonb, %s::jsonb, %s
+                    )
                     RETURNING id;
                     """,
                     (
+                        str(model_version_id),
                         model_name,
                         algorithm,
                         version_str,
@@ -276,29 +324,18 @@ class WorkflowRepository:
                         is_supervised,
                         json.dumps(hyperparameters),
                         json.dumps(feature_names),
+                        acc_val,
+                        prec_val,
+                        rec_val,
+                        f1_val,
+                        roc_val,
+                        json.dumps(cm_val),
+                        json.dumps(evaluation_details),
+                        json.dumps([eval_entry]),
+                        evaluated_at,
                     ),
                 )
                 model_version_id = cur.fetchone()["id"]
-
-                cur.execute(
-                    """
-                    INSERT INTO public.model_evaluations (
-                        model_version_id, accuracy, precision, recall, f1_score,
-                        roc_auc, confusion_matrix, evaluation_details
-                    )
-                    VALUES (%s::uuid, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb);
-                    """,
-                    (
-                        str(model_version_id),
-                        metrics.get("accuracy") if metrics else None,
-                        metrics.get("precision") if metrics else None,
-                        metrics.get("recall") if metrics else None,
-                        metrics.get("f1_score") if metrics else None,
-                        metrics.get("roc_auc") if metrics else None,
-                        json.dumps(metrics.get("confusion_matrix", {}) if metrics else {}),
-                        json.dumps(evaluation_details),
-                    ),
-                )
 
                 total_inserted, suspicious_count, warnings_cnt = self._batch_persist_results_and_warnings(
                     cur,
@@ -470,12 +507,27 @@ class WorkflowRepository:
     ) -> tuple[list[dict[str, Any]], int]:
         conditions = ["1=1"]
         params: list[object] = []
+        needs_run_join = False
+        needs_consumer_join = False
+
         if run_id:
             conditions.append("res.detection_run_id = %s::uuid")
             params.append(str(run_id))
+        elif not dataset_id and not consumer_id and not (search and search.strip()):
+            # Avoid full-table sorting across every historical run when browsing top anomalies
+            conditions.append(
+                """res.detection_run_id = (
+                    SELECT id FROM public.detection_runs
+                    WHERE status = 'completed'
+                    ORDER BY completed_at DESC NULLS LAST, created_at DESC
+                    LIMIT 1
+                )"""
+            )
+
         if dataset_id:
             conditions.append("run.dataset_id = %s::uuid")
             params.append(str(dataset_id))
+            needs_run_join = True
         if consumer_id:
             conditions.append("res.consumer_id = %s::uuid")
             params.append(str(consumer_id))
@@ -488,30 +540,43 @@ class WorkflowRepository:
         if search and search.strip():
             conditions.append("c.consumer_number ILIKE %s")
             params.append(f"%{search.strip()}%")
+            needs_consumer_join = True
 
         where_sql = " WHERE " + " AND ".join(conditions)
+        light_joins = ""
+        if needs_run_join:
+            light_joins += " JOIN public.detection_runs run ON run.id = res.detection_run_id"
+        if needs_consumer_join:
+            light_joins += " JOIN public.consumers c ON c.id = res.consumer_id"
+
         count_sql = f"""
             SELECT COUNT(*)
             FROM public.detection_results res
-            JOIN public.detection_runs run ON run.id = res.detection_run_id
-            JOIN public.consumers c ON c.id = res.consumer_id
+            {light_joins}
             {where_sql};
         """
         query_sql = f"""
+            WITH paged_ids AS (
+                SELECT res.id
+                FROM public.detection_results res
+                {light_joins}
+                {where_sql}
+                ORDER BY res.anomaly_score DESC, res.created_at DESC
+                LIMIT %s OFFSET %s
+            )
             SELECT res.id, res.detection_run_id, res.consumer_id,
                    c.consumer_number, run.dataset_id, d.name AS dataset_name,
                    run.algorithm, mv.version AS model_version,
                    c.average_consumption::float8, c.total_consumption::float8,
                    res.anomaly_score::float8, res.risk_level, res.predicted_label,
                    res.explanation, res.investigation_status, res.created_at
-            FROM public.detection_results res
+            FROM paged_ids p
+            JOIN public.detection_results res ON res.id = p.id
             JOIN public.detection_runs run ON run.id = res.detection_run_id
             JOIN public.datasets d ON d.id = run.dataset_id
             JOIN public.consumers c ON c.id = res.consumer_id
             LEFT JOIN public.model_versions mv ON mv.id = run.model_version_id
-            {where_sql}
-            ORDER BY res.anomaly_score DESC, res.created_at DESC
-            LIMIT %s OFFSET %s;
+            ORDER BY res.anomaly_score DESC, res.created_at DESC;
         """
         with get_postgres_connection(settings) as conn:
             with conn.cursor() as cur:
@@ -547,7 +612,7 @@ class WorkflowRepository:
         return dict(row) if row else None
 
     # ------------------------------------------------------------------
-    # Early Warnings
+    # Early Warnings (consolidated into detection_results.warning_*)
     # ------------------------------------------------------------------
 
     def list_early_warnings(
@@ -560,33 +625,98 @@ class WorkflowRepository:
         offset: int = 0,
         settings: Optional[Settings] = None,
     ) -> tuple[list[dict[str, Any]], int]:
-        conditions = []
+        norm_sev = (severity or "").strip().lower()
+
+        if not include_resolved and norm_sev in {"normal", "low", "medium"} and not status_filter:
+            # Allow inspecting Normal (low-risk) & Medium detections from the latest completed run
+            # alongside formal High/Critical early warnings without inflating active alert counts.
+            if norm_sev in {"normal", "low"}:
+                row_filter = "dr.predicted_label = 'normal' AND dr.risk_level = 'low'"
+                sev_expr = "'normal'::text"
+                type_expr = "COALESCE(dr.warning_type, run.algorithm || ' (normal baseline)')"
+                desc_expr = (
+                    "COALESCE(dr.warning_description, dr.explanation->>'summary', "
+                    "'Consumption pattern aligns with historical baseline norms.')"
+                )
+                status_expr = "'normal'::text"
+            else:
+                row_filter = "dr.risk_level = 'medium'"
+                sev_expr = "'medium'::text"
+                type_expr = "COALESCE(dr.warning_type, run.algorithm || ' (medium risk)')"
+                desc_expr = (
+                    "COALESCE(dr.warning_description, dr.explanation->>'summary', "
+                    "'Moderate consumption variation under routine monitoring.')"
+                )
+                status_expr = "COALESCE(dr.warning_status, 'monitoring')"
+
+            latest_run_cond = """
+                dr.detection_run_id = (
+                    SELECT id FROM public.detection_runs
+                    WHERE status = 'completed'
+                    ORDER BY completed_at DESC NULLS LAST, created_at DESC
+                    LIMIT 1
+                )
+            """
+            count_sql = f"""
+                SELECT COUNT(*)
+                FROM public.detection_results dr
+                WHERE {latest_run_cond} AND {row_filter};
+            """
+            query_sql = f"""
+                SELECT dr.id, dr.consumer_id, c.consumer_number, dr.detection_run_id,
+                       run.algorithm, d.name AS dataset_name,
+                       {type_expr} AS warning_type,
+                       {sev_expr} AS severity,
+                       {desc_expr} AS description,
+                       {status_expr} AS status,
+                       dr.created_at,
+                       dr.warning_resolved_at AS resolved_at
+                FROM public.detection_results dr
+                JOIN public.consumers c ON c.id = dr.consumer_id
+                JOIN public.detection_runs run ON run.id = dr.detection_run_id
+                JOIN public.datasets d ON d.id = run.dataset_id
+                WHERE {latest_run_cond} AND {row_filter}
+                ORDER BY dr.anomaly_score DESC, dr.created_at DESC
+                LIMIT %s OFFSET %s;
+            """
+            with get_postgres_connection(settings) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(count_sql)
+                    total = int(cur.fetchone()[0])
+                with conn.cursor(row_factory=dict_row) as cur:
+                    cur.execute(query_sql, (limit, offset))
+                    items = [dict(r) for r in cur.fetchall()]
+            return items, total
+
+        conditions = ["dr.warning_status IS NOT NULL"]
         if include_resolved:
-            conditions.append("ew.status IN ('resolved', 'dismissed')")
+            conditions.append("dr.warning_status IN ('resolved', 'dismissed')")
         else:
-            conditions.append("ew.status NOT IN ('resolved', 'dismissed')")
+            conditions.append("dr.warning_status NOT IN ('resolved', 'dismissed')")
 
         params: list[object] = []
-        if severity:
-            conditions.append("ew.severity = %s")
-            params.append(severity)
+        if norm_sev:
+            conditions.append("dr.warning_severity = %s")
+            params.append(norm_sev)
         if status_filter:
-            conditions.append("ew.status = %s")
+            conditions.append("dr.warning_status = %s")
             params.append(status_filter)
 
         where_sql = " WHERE " + " AND ".join(conditions)
-        count_sql = f"SELECT COUNT(*) FROM public.early_warnings ew {where_sql};"
+        count_sql = f"SELECT COUNT(*) FROM public.detection_results dr {where_sql};"
         query_sql = f"""
-            SELECT ew.id, ew.consumer_id, c.consumer_number, ew.detection_run_id,
+            SELECT dr.id, dr.consumer_id, c.consumer_number, dr.detection_run_id,
                    run.algorithm, d.name AS dataset_name,
-                   ew.warning_type, ew.severity, ew.description, ew.status,
-                   ew.created_at, ew.resolved_at
-            FROM public.early_warnings ew
-            JOIN public.consumers c ON c.id = ew.consumer_id
-            JOIN public.detection_runs run ON run.id = ew.detection_run_id
+                   dr.warning_type, dr.warning_severity AS severity,
+                   dr.warning_description AS description, dr.warning_status AS status,
+                   COALESCE(dr.warning_created_at, dr.created_at) AS created_at,
+                   dr.warning_resolved_at AS resolved_at
+            FROM public.detection_results dr
+            JOIN public.consumers c ON c.id = dr.consumer_id
+            JOIN public.detection_runs run ON run.id = dr.detection_run_id
             JOIN public.datasets d ON d.id = run.dataset_id
             {where_sql}
-            ORDER BY ew.created_at DESC
+            ORDER BY COALESCE(dr.warning_created_at, dr.created_at) DESC
             LIMIT %s OFFSET %s;
         """
         with get_postgres_connection(settings) as conn:
@@ -607,11 +737,15 @@ class WorkflowRepository:
     ) -> Optional[dict[str, Any]]:
         resolved_expr = "timezone('utc', now())" if status in {"resolved", "dismissed"} else "NULL"
         sql = f"""
-            UPDATE public.early_warnings
-            SET status = %s,
-                resolved_at = {resolved_expr}
-            WHERE id = %s::uuid
-            RETURNING id, consumer_id, detection_run_id, warning_type, severity, description, status, created_at, resolved_at;
+            UPDATE public.detection_results
+            SET warning_status = %s,
+                warning_resolved_at = {resolved_expr}
+            WHERE id = %s::uuid AND warning_status IS NOT NULL
+            RETURNING id, consumer_id, detection_run_id, warning_type,
+                      warning_severity AS severity, warning_description AS description,
+                      warning_status AS status,
+                      COALESCE(warning_created_at, created_at) AS created_at,
+                      warning_resolved_at AS resolved_at;
         """
         with get_postgres_connection(settings) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
@@ -623,14 +757,15 @@ class WorkflowRepository:
     def get_early_warning_summary(self, settings: Optional[Settings] = None) -> dict[str, int]:
         sql = """
             SELECT
-                COUNT(*) FILTER (WHERE status NOT IN ('resolved', 'dismissed')) AS active_total,
-                COUNT(*) FILTER (WHERE status = 'open') AS open_count,
-                COUNT(*) FILTER (WHERE status = 'acknowledged') AS acknowledged_count,
-                COUNT(*) FILTER (WHERE status = 'escalated') AS escalated_count,
-                COUNT(*) FILTER (WHERE status IN ('resolved', 'dismissed')) AS resolved_total,
-                COUNT(*) FILTER (WHERE status NOT IN ('resolved', 'dismissed') AND severity = 'high') AS high_priority_count,
-                COUNT(*) FILTER (WHERE status NOT IN ('resolved', 'dismissed') AND severity = 'critical') AS critical_count
-            FROM public.early_warnings;
+                COUNT(*) FILTER (WHERE warning_status NOT IN ('resolved', 'dismissed')) AS active_total,
+                COUNT(*) FILTER (WHERE warning_status = 'open') AS open_count,
+                COUNT(*) FILTER (WHERE warning_status = 'acknowledged') AS acknowledged_count,
+                COUNT(*) FILTER (WHERE warning_status = 'escalated') AS escalated_count,
+                COUNT(*) FILTER (WHERE warning_status IN ('resolved', 'dismissed')) AS resolved_total,
+                COUNT(*) FILTER (WHERE warning_status NOT IN ('resolved', 'dismissed') AND warning_severity = 'high') AS high_priority_count,
+                COUNT(*) FILTER (WHERE warning_status NOT IN ('resolved', 'dismissed') AND warning_severity = 'critical') AS critical_count
+            FROM public.detection_results
+            WHERE warning_status IS NOT NULL;
         """
         with get_postgres_connection(settings) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
@@ -639,7 +774,7 @@ class WorkflowRepository:
         return {k: int(v or 0) for k, v in dict(row or {}).items()}
 
     # ------------------------------------------------------------------
-    # Model Versions & Evaluations
+    # Model Versions & Evaluations (consolidated in model_versions)
     # ------------------------------------------------------------------
 
     def list_models_and_evaluations(self, settings: Optional[Settings] = None) -> dict[str, Any]:
@@ -647,21 +782,24 @@ class WorkflowRepository:
             SELECT mv.id, mv.model_name, mv.algorithm, mv.version, mv.model_file_path,
                    mv.training_dataset_id, d.name AS training_dataset_name,
                    mv.is_active, mv.is_supervised, mv.hyperparameters, mv.feature_columns,
+                   mv.accuracy::float8, mv.precision::float8, mv.recall::float8,
+                   mv.f1_score::float8, mv.roc_auc::float8, mv.evaluated_at,
                    mv.created_at
             FROM public.model_versions mv
             LEFT JOIN public.datasets d ON d.id = mv.training_dataset_id
             ORDER BY mv.created_at DESC;
         """
         eval_sql = """
-            SELECT me.id, me.model_version_id, mv.model_name, mv.algorithm, mv.version,
+            SELECT mv.id AS id, mv.id AS model_version_id, mv.model_name, mv.algorithm, mv.version,
                    mv.is_supervised, d.name AS training_dataset_name,
-                   me.accuracy::float8, me.precision::float8, me.recall::float8,
-                   me.f1_score::float8, me.roc_auc::float8,
-                   me.confusion_matrix, me.evaluation_details, me.evaluated_at
-            FROM public.model_evaluations me
-            JOIN public.model_versions mv ON mv.id = me.model_version_id
+                   mv.accuracy::float8, mv.precision::float8, mv.recall::float8,
+                   mv.f1_score::float8, mv.roc_auc::float8,
+                   mv.confusion_matrix, mv.evaluation_details, mv.evaluation_history,
+                   mv.evaluated_at
+            FROM public.model_versions mv
             LEFT JOIN public.datasets d ON d.id = mv.training_dataset_id
-            ORDER BY me.evaluated_at DESC;
+            WHERE mv.evaluated_at IS NOT NULL
+            ORDER BY mv.evaluated_at DESC;
         """
         with get_postgres_connection(settings) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
@@ -795,6 +933,7 @@ class WorkflowRepository:
                    c.minimum_consumption::float8, c.maximum_consumption::float8,
                    i.assigned_to, COALESCE(p.full_name, 'Unassigned') AS assigned_to_name,
                    i.status, i.priority, i.findings, i.conclusion,
+                   COALESCE(i.notes, '[]'::jsonb) AS notes,
                    dr.anomaly_score::float8, dr.risk_level, dr.predicted_label, dr.explanation,
                    run.algorithm, d.name AS dataset_name,
                    i.created_at, i.updated_at, i.closed_at
@@ -807,16 +946,6 @@ class WorkflowRepository:
             WHERE i.id = %s::uuid
             LIMIT 1;
         """
-        notes_sql = """
-            SELECT n.id, n.investigation_id, n.user_id,
-                   COALESCE(p.full_name, 'Operator') AS author_name,
-                   COALESCE(p.role, 'analyst') AS author_role,
-                   n.note, n.created_at
-            FROM public.investigation_notes n
-            LEFT JOIN public.profiles p ON p.id = n.user_id
-            WHERE n.investigation_id = %s::uuid
-            ORDER BY n.created_at ASC;
-        """
         with get_postgres_connection(settings) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute(inv_sql, (str(investigation_id),))
@@ -824,8 +953,7 @@ class WorkflowRepository:
                 if not row:
                     return None
                 inv = dict(row)
-                cur.execute(notes_sql, (str(investigation_id),))
-                inv["notes"] = [dict(r) for r in cur.fetchall()]
+                inv["notes"] = list(inv.get("notes") or [])
         return inv
 
     def update_investigation(
@@ -899,32 +1027,36 @@ class WorkflowRepository:
         with get_postgres_connection(settings) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute(
-                    "SELECT id FROM public.investigations WHERE id = %s::uuid LIMIT 1;",
-                    (str(investigation_id),),
-                )
-                if not cur.fetchone():
-                    raise KeyError("Investigation not found.")
-
-                cur.execute(
-                    """
-                    INSERT INTO public.investigation_notes (investigation_id, user_id, note)
-                    VALUES (%s::uuid, %s::uuid, %s)
-                    RETURNING id, investigation_id, user_id, note, created_at;
-                    """,
-                    (str(investigation_id), str(user_id), note.strip()),
-                )
-                row = dict(cur.fetchone())
-                cur.execute(
                     "SELECT full_name, role FROM public.profiles WHERE id = %s::uuid;",
                     (str(user_id),),
                 )
                 prof = cur.fetchone()
+                author_name = prof["full_name"] if prof else "Operator"
+                author_role = prof["role"] if prof else "analyst"
+                created_at = datetime.now(timezone.utc)
+                entry = {
+                    "id": str(uuid4()),
+                    "investigation_id": str(investigation_id),
+                    "user_id": str(user_id),
+                    "author_name": author_name,
+                    "author_role": author_role,
+                    "note": note.strip(),
+                    "created_at": created_at.isoformat(),
+                }
+                cur.execute(
+                    """
+                    UPDATE public.investigations
+                    SET notes = COALESCE(notes, '[]'::jsonb) || %s::jsonb,
+                        updated_at = timezone('utc', now())
+                    WHERE id = %s::uuid
+                    RETURNING id;
+                    """,
+                    (json.dumps([entry]), str(investigation_id)),
+                )
+                if not cur.fetchone():
+                    raise KeyError("Investigation not found.")
             conn.commit()
-        return {
-            **row,
-            "author_name": prof["full_name"] if prof else "Operator",
-            "author_role": prof["role"] if prof else "analyst",
-        }
+        return entry
 
     # ------------------------------------------------------------------
     # Generated Reports

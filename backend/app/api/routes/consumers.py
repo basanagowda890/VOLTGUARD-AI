@@ -6,7 +6,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from app.core.config import Settings, get_settings
 from app.core.security import require_authenticated_profile
-from app.integrations.storage import StorageOperationError, download_dataset_to_tempfile
+from app.integrations.storage import (
+    StorageOperationError,
+    download_dataset_to_tempfile,
+    get_or_cache_dataset_csv,
+)
 from app.ml.features import extract_consumer_series_from_csv
 from app.repositories.analytics_repository import AnalyticsRepository
 from app.schemas.profile import ProfileResponse
@@ -87,20 +91,20 @@ def get_consumer_consumption_series(
     }
     source_note = "Historical daily consumption columns loaded from stored CSV."
 
-    tmp_path: Optional[Path] = None
     if storage_path:
         try:
-            tmp_path = download_dataset_to_tempfile(str(storage_path), settings=settings)
+            cached_path = get_or_cache_dataset_csv(
+                str(storage_path),
+                settings=settings,
+                downloader=download_dataset_to_tempfile,
+            )
             series = extract_consumer_series_from_csv(
-                tmp_path,
+                cached_path,
                 str(consumer["consumer_number"]),
                 chunk_rows=settings.csv_chunk_rows,
             )
         except StorageOperationError:
             source_note = "Original CSV file unavailable in storage; showing aggregate summary only."
-        finally:
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
     else:
         source_note = "No storage object attached to dataset; showing aggregate summary only."
 

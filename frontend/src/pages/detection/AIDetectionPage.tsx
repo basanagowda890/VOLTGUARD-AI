@@ -73,7 +73,7 @@ export const AIDetectionPage: React.FC = () => {
 
   // Run Config state
   const [executionMode, setExecutionMode] = useState<'predict_saved' | 'train_new'>('train_new');
-  const [selectedDatasetId, setSelectedDatasetId] = useState<string>(activeDatasetId || '');
+  const [selectedDatasetId, setSelectedDatasetId] = useState<string>('');
   const [algorithms, setAlgorithms] = useState<AlgorithmDescriptorDTO[]>([]);
   const [savedModels, setSavedModels] = useState<TrainedModelVersionDTO[]>([]);
   const [artifactFiles, setArtifactFiles] = useState<string[]>([]);
@@ -87,7 +87,9 @@ export const AIDetectionPage: React.FC = () => {
   const [riskThreshold, setRiskThreshold] = useState(0.65);
 
   const [isRunning, setIsRunning] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [runError, setRunError] = useState<string | null>(null);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
   const [latestRun, setLatestRun] = useState<DetectionRunItemDTO | null>(null);
   const [runs, setRuns] = useState<DetectionRunItemDTO[]>([]);
 
@@ -109,12 +111,24 @@ export const AIDetectionPage: React.FC = () => {
 
   useEffect(() => {
     if (!selectedDatasetId && datasets.length > 0) {
-      const completed = datasets.find((d) => d.status === 'completed');
+      const preferredActive = datasets.find(
+        (d) => d.id === activeDatasetId && d.status === 'completed',
+      );
+      const completed = preferredActive ?? datasets.find((d) => d.status === 'completed');
       setSelectedDatasetId((completed ?? datasets[0]).id);
     }
-  }, [datasets, selectedDatasetId]);
+  }, [activeDatasetId, datasets, selectedDatasetId]);
+
+  const sortedDatasets = [...datasets].sort((a, b) => {
+    if (a.status === 'completed' && b.status !== 'completed') return -1;
+    if (a.status !== 'completed' && b.status === 'completed') return 1;
+    return 0;
+  });
+  const selectedDatasetObj = datasets.find((d) => d.id === selectedDatasetId) ?? null;
+  const isSelectedDatasetReady = selectedDatasetObj?.status === 'completed';
 
   const loadModelsAndRuns = useCallback(async () => {
+    setCatalogError(null);
     try {
       const [cat, runsRes] = await Promise.all([
         detectionService.listModels(),
@@ -129,12 +143,16 @@ export const AIDetectionPage: React.FC = () => {
           !(m.algorithm === 'local_outlier_factor' && m.hyperparameters?.novelty === false),
       );
       if (reusable.length > 0) {
-        setSelectedModelVersionId((prev) => prev || reusable[0].id);
+        setSelectedModelVersionId((prev) =>
+          prev && reusable.some((m) => m.id === prev) ? prev : reusable[0].id,
+        );
         setExecutionMode((prev) => (prev === 'train_new' ? 'predict_saved' : prev));
       }
       setRuns(runsRes.items);
-    } catch {
-      // Handled gracefully when page checks
+    } catch (err) {
+      setCatalogError(
+        err instanceof Error ? err.message : 'Unable to load saved models and detection run history.',
+      );
     }
   }, []);
 
@@ -167,6 +185,30 @@ export const AIDetectionPage: React.FC = () => {
     void loadModelsAndRuns();
     void loadResults();
   }, [loadModelsAndRuns, loadResults, refreshWorkspace]);
+
+  // Live elapsed timer while inference/training request is in flight
+  useEffect(() => {
+    if (!isRunning) {
+      setElapsedSeconds(0);
+      return undefined;
+    }
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      setElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isRunning]);
+
+  // Poll run history if another tab or background execution is actively running
+  const hasRunningJobs = runs.some((r) => r.status === 'running');
+  useEffect(() => {
+    if (!hasRunningJobs) return undefined;
+    const interval = window.setInterval(() => {
+      void loadModelsAndRuns();
+      void loadResults();
+    }, 3000);
+    return () => window.clearInterval(interval);
+  }, [hasRunningJobs, loadModelsAndRuns, loadResults]);
 
   const handleTabChange = (t: string) => {
     const typed = t as DetectionTab;
@@ -205,12 +247,17 @@ export const AIDetectionPage: React.FC = () => {
               risk_threshold: riskThreshold,
             });
       setLatestRun(run);
+      const filterAlreadyMatches = filterRunId === run.id && page === 1;
       setFilterRunId(run.id);
       setPage(1);
       toast.success(
-        `${executionMode === 'predict_saved' ? 'Saved-model inference' : 'Training & detection'} completed: flagged ${run.suspicious_consumers} of ${run.total_consumers} consumers.`,
+        `${executionMode === 'predict_saved' ? 'Saved-model inference' : 'Training & detection'} completed in ${run.execution_time?.toFixed(1) ?? '—'}s: flagged ${run.suspicious_consumers} of ${run.total_consumers} consumers.`,
       );
-      await Promise.all([loadModelsAndRuns(), loadResults(), refreshWorkspace()]);
+      await Promise.all([
+        loadModelsAndRuns(),
+        refreshWorkspace(),
+        ...(filterAlreadyMatches ? [loadResults()] : []),
+      ]);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'AI detection run failed.';
       setRunError(msg);
@@ -351,12 +398,16 @@ export const AIDetectionPage: React.FC = () => {
                     </label>
                     <select
                       value={selectedDatasetId}
-                      onChange={(e) => setSelectedDatasetId(e.target.value)}
+                      onChange={(e) => {
+                        setSelectedDatasetId(e.target.value);
+                        setRunError(null);
+                      }}
                       className="h-10 w-full rounded-lg border border-slate-700/80 bg-[#0A111F] px-3 text-xs text-slate-100 focus:border-blue-500 focus:outline-none"
                     >
-                      {datasets.map((d) => (
-                        <option key={d.id} value={d.id}>
-                          {d.name} ({d.status} · {formatNumber(d.total_consumers)} consumers)
+                      {sortedDatasets.map((d) => (
+                        <option key={d.id} value={d.id} disabled={d.status !== 'completed'}>
+                          {d.name} ({d.status === 'completed' ? 'processed' : 'unprocessed — process first'} ·{' '}
+                          {formatNumber(d.total_consumers)} consumers · {d.id.slice(0, 8)})
                         </option>
                       ))}
                     </select>
@@ -528,9 +579,39 @@ export const AIDetectionPage: React.FC = () => {
                   )}
                 </div>
 
-                {runError && (
+                {selectedDatasetObj && !isSelectedDatasetReady && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 text-xs text-amber-200">
+                    <span>
+                      Selected dataset <strong>{selectedDatasetObj.name}</strong> has status{' '}
+                      <span className="font-mono">{selectedDatasetObj.status}</span> and has not been
+                      processed into consumer records yet.
+                    </span>
+                    <Link to="/dataset?tab=quality" className="font-semibold text-cyan-300 hover:underline">
+                      Process in Dataset Management →
+                    </Link>
+                  </div>
+                )}
+
+                {(catalogError || runError) && (
                   <div className="rounded-lg border border-red-500/35 bg-red-500/10 p-3 text-xs text-red-300">
-                    {runError}
+                    {runError ?? catalogError}
+                  </div>
+                )}
+
+                {isRunning && (
+                  <div className="rounded-lg border border-blue-500/30 bg-blue-500/10 p-3 text-xs text-blue-100">
+                    <div className="flex items-center justify-between font-semibold">
+                      <span className="inline-flex items-center gap-2">
+                        <RefreshCw className="h-3.5 w-3.5 animate-spin text-cyan-300" />
+                        {executionMode === 'predict_saved'
+                          ? 'Scoring dataset with saved .joblib model...'
+                          : 'Training & scoring ML model...'}
+                      </span>
+                      <span className="font-mono text-cyan-300">{elapsedSeconds}s elapsed</span>
+                    </div>
+                    <p className="mt-1 text-[11px] text-slate-300">
+                      First run extracts and caches 12 historical consumption features; subsequent saved-model runs reuse the cached feature matrix for faster scoring.
+                    </p>
                   </div>
                 )}
 
@@ -541,13 +622,13 @@ export const AIDetectionPage: React.FC = () => {
                   </span>
                   <button
                     type="button"
-                    disabled={!canRunDetection || isRunning}
+                    disabled={!canRunDetection || isRunning || !isSelectedDatasetReady}
                     onClick={() => void handleStartDetection()}
                     className="vg-btn-primary disabled:opacity-50"
                   >
                     <Play className="h-4 w-4" />
                     {isRunning
-                      ? 'Executing ML Pipeline...'
+                      ? `Executing (${elapsedSeconds}s)...`
                       : executionMode === 'predict_saved'
                         ? 'Run Saved-Model Inference'
                         : 'Start AI Detection'}
@@ -564,18 +645,18 @@ export const AIDetectionPage: React.FC = () => {
           >
             {latestRun && (
               <div className="mb-4 rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3.5 text-xs">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-300">
-                    <CheckCircle2 className="h-4 w-4" /> Run Completed ({latestRun.algorithm})
+                    <CheckCircle2 className="h-4 w-4 shrink-0" /> Run Completed ({latestRun.algorithm})
                   </span>
-                  <span className="font-mono text-slate-300">
+                  <span className="shrink-0 font-mono text-slate-300">
                     {latestRun.execution_time != null ? `${latestRun.execution_time.toFixed(2)}s` : ''}
                   </span>
                 </div>
                 <p className="mt-1.5 text-slate-200">
-                  Flagged <strong>{latestRun.suspicious_consumers}</strong> suspicious out of{' '}
-                  <strong>{latestRun.total_consumers}</strong> consumers. Early warnings generated:{' '}
-                  <strong>{latestRun.warnings_generated ?? 0}</strong>.
+                  Flagged <strong>{formatNumber(latestRun.suspicious_consumers)}</strong> suspicious out of{' '}
+                  <strong>{formatNumber(latestRun.total_consumers)}</strong> consumers. Early warnings generated:{' '}
+                  <strong>{formatNumber(latestRun.warnings_generated ?? 0)}</strong>.
                 </p>
                 <button
                   type="button"
@@ -594,26 +675,42 @@ export const AIDetectionPage: React.FC = () => {
               />
             ) : (
               <div className="space-y-2.5">
-                {runs.slice(0, 6).map((r) => (
-                  <button
-                    key={r.id}
-                    type="button"
-                    onClick={() => {
-                      setFilterRunId(r.id);
-                      setPage(1);
-                      handleTabChange('results');
-                    }}
-                    className="flex w-full items-center justify-between rounded-lg border border-slate-800 bg-[#0A111F] px-3 py-2.5 text-left text-xs transition-colors hover:border-slate-700"
-                  >
-                    <div className="min-w-0">
-                      <p className="truncate font-semibold text-slate-100">{r.dataset_name}</p>
-                      <p className="mt-0.5 font-mono text-[11px] text-cyan-300">
-                        {r.algorithm} · {r.suspicious_consumers}/{r.total_consumers} flagged
-                      </p>
-                    </div>
-                    <StatusBadge status={r.status} />
-                  </button>
-                ))}
+                {runs.slice(0, 6).map((r) => {
+                  const isSavedInference = r.summary?.mode === 'saved_model_inference';
+                  return (
+                    <button
+                      key={r.id}
+                      type="button"
+                      onClick={() => {
+                        setFilterRunId(r.id);
+                        setPage(1);
+                        handleTabChange('results');
+                      }}
+                      className="flex w-full items-center justify-between gap-3 rounded-lg border border-slate-800 bg-[#0A111F] px-3 py-2.5 text-left text-xs transition-colors hover:border-slate-700"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <p className="truncate font-semibold text-slate-100">{r.dataset_name}</p>
+                          <span className="shrink-0 rounded border border-slate-700/80 bg-slate-800/70 px-1.5 py-0.5 text-[10px] text-slate-300">
+                            {isSavedInference ? 'Saved Model' : 'Trained'}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 truncate font-mono text-[11px] text-cyan-300">
+                          {r.algorithm} ·{' '}
+                          {r.status === 'running'
+                            ? 'Scoring consumers...'
+                            : `${formatNumber(r.suspicious_consumers)}/${formatNumber(r.total_consumers)} flagged`}
+                          {r.execution_time != null && r.status !== 'running'
+                            ? ` · ${r.execution_time.toFixed(1)}s`
+                            : ''}
+                        </p>
+                      </div>
+                      <div className="shrink-0">
+                        <StatusBadge status={r.status} />
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
             )}
           </ChartCard>
@@ -790,12 +887,54 @@ export const AIDetectionPage: React.FC = () => {
 
       {activeTab === 'explainability' && (
         <div className="space-y-6">
-          {!explainedResult ? (
+          {resultsLoading && !explainedResult && (
+            <LoadingState message="Loading scored consumer predictions for explanation..." />
+          )}
+          {!resultsLoading && resultsError && !explainedResult && (
+            <ErrorState
+              title="Unable to load detection results for Explainable AI"
+              message={resultsError}
+              onRetry={() => void loadResults()}
+            />
+          )}
+          {!resultsLoading && !resultsError && !explainedResult && (
             <EmptyState
               title="No consumer prediction selected for explanation"
               description="Select a scored consumer from the Detection Results tab to inspect feature Z-scores and decision rationale."
+              action={
+                <button
+                  type="button"
+                  onClick={() => handleTabChange('results')}
+                  className="vg-btn-primary"
+                >
+                  Open Detection Results
+                </button>
+              }
             />
-          ) : (
+          )}
+          {explainedResult && (
+            <>
+              {results.length > 1 && (
+                <div className="vg-card flex flex-wrap items-center justify-between gap-3 p-4">
+                  <span className="text-xs font-medium text-slate-300">
+                    Explained Consumer Prediction:
+                  </span>
+                  <select
+                    value={explainedResult.id}
+                    onChange={(e) => {
+                      const picked = results.find((r) => r.id === e.target.value);
+                      if (picked) setExplainedResult(picked);
+                    }}
+                    className="h-9 min-w-[260px] rounded-lg border border-slate-700/80 bg-[#0A111F] px-3 text-xs text-slate-100 focus:border-blue-500 focus:outline-none"
+                  >
+                    {results.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.consumer_number} — {r.algorithm} (score {r.anomaly_score.toFixed(4)} · {r.risk_level})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
             <div className="grid gap-6 xl:grid-cols-12">
               <ChartCard
                 title={`Feature Contribution Breakdown — ${explainedResult.consumer_number}`}
@@ -881,6 +1020,7 @@ export const AIDetectionPage: React.FC = () => {
                 </div>
               </ChartCard>
             </div>
+            </>
           )}
         </div>
       )}

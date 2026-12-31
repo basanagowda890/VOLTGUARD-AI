@@ -133,7 +133,7 @@ export const consumerService = {
     try {
       const { data } = await apiClient.get<ConsumerConsumptionSeriesDTO>(
         `/consumers/${consumerId}/consumption`,
-        { timeout: 60000 },
+        { timeout: 300000 },
       );
       return data;
     } catch (error) {

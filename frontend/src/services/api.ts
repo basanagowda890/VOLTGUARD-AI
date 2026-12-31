@@ -119,11 +119,29 @@ export function getStoredAccessToken(): string | null {
 
 export const apiClient = axios.create({
   baseURL: API_BASE_URL,
-  timeout: 15000,
+  timeout: 45000,
   headers: {
     Accept: 'application/json',
   },
 });
+
+export async function extractDownloadErrorMessage(error: unknown): Promise<string> {
+  if (axios.isAxiosError(error) && error.response?.data instanceof Blob) {
+    try {
+      const text = await error.response.data.text();
+      const parsed = JSON.parse(text) as { detail?: unknown; message?: string };
+      if (typeof parsed.detail === 'string' && parsed.detail.trim()) {
+        return parsed.detail;
+      }
+      if (typeof parsed.message === 'string' && parsed.message.trim()) {
+        return parsed.message;
+      }
+    } catch {
+      // Fallback to standard normalizer below
+    }
+  }
+  return normalizeApiError(error).message;
+}
 
 apiClient.interceptors.request.use(
   (config: InternalAxiosRequestConfig) => {
@@ -166,7 +184,7 @@ export interface ApiAvailabilityResult {
 
 export async function checkBackendHealth(): Promise<ApiAvailabilityResult> {
   try {
-    await apiClient.get('/health', { timeout: 3000 });
+    await apiClient.get('/health', { timeout: 4000 });
     return { connected: true, message: 'FastAPI backend reachable' };
   } catch (error) {
     const normalized = normalizeApiError(error);
